@@ -163,6 +163,26 @@ def _pause(page, ms):
         time.sleep(ms / 1000.0)
 
 
+def accept_dialog(d):
+    """Accept a browser alert/confirm. Safe when another handler already handled it
+    (otherwise Playwright raises 'Cannot accept dialog which is already handled!')."""
+    try:
+        d.accept()
+    except Exception:
+        pass
+
+
+def watch_dialogs(page):
+    """Attach the dialog handler to a page ONCE (never twice)."""
+    if getattr(page, "_orders_dialog_ok", False):
+        return
+    page.on("dialog", accept_dialog)
+    try:
+        page._orders_dialog_ok = True
+    except Exception:
+        pass
+
+
 def click_and_follow(page, loc):
     """Click `loc`. Returns the new tab if the click opened one, else `page`.
     A REAL click error (element not clickable, timeout) is raised - it is not hidden as 'no new tab'."""
@@ -905,7 +925,7 @@ def recover_to_home(context, page, home_url):
                 pass
     if page.is_closed():
         page = context.new_page()
-        page.on("dialog", lambda d: d.accept())
+    watch_dialogs(page)
     page.goto(home_url, wait_until="domcontentloaded")
     reload_if_bad_gateway(page)
     if not l2.is_logged_in(page, 10_000):
@@ -921,7 +941,7 @@ def pick_page(context):
         if not pg.is_closed():
             return pg
     pg = context.new_page()
-    pg.on("dialog", lambda d: d.accept())
+    watch_dialogs(pg)
     return pg
 
 
