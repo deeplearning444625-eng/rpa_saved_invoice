@@ -13,8 +13,11 @@ PACKING LIST (-PL.pdf): only the "Actual Manufacturer" address on page 1 is chan
 All other pages / graphics (boxes, corner marks, lines) are left untouched.
 Requires:  pip install pymupdf
 """
+import importlib
 import io
 import re
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -254,13 +257,33 @@ def preview_png(pdf_bytes, dpi=130, last=False):
 
 
 # ---------------------------------------------------------------------------------- Streamlit UI
+def _install_pymupdf():
+    """pip install pymupdf into the running environment, then import it. Returns (ok, pip output)."""
+    global fitz
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "pymupdf"], capture_output=True, text=True)
+    importlib.invalidate_caches()
+    try:
+        fitz = importlib.import_module("pymupdf")
+        return True, r.stdout[-1500:] + r.stderr[-1500:]
+    except ImportError:
+        return False, r.stdout[-1500:] + r.stderr[-1500:]
+
+
 def render_invoice_editor():
     k = "inv1"
     if fitz is None:
         st.title("✂️ Invoice PDF Editor")
         st.error("The PDF library **PyMuPDF** is not installed on this server.")
-        st.markdown("Add this line to **requirements.txt** (the file next to the app in your repository), "
-                    "then reboot / redeploy the app:\n\n```\npymupdf\n```\n"
+        if st.button("⬇ Install PyMuPDF now (takes ~20 seconds)", type="primary", key=f"{k}_install"):
+            with st.spinner("pip install pymupdf ..."):
+                ok, out = _install_pymupdf()
+            if ok:
+                st.rerun()
+            st.error("Install failed - see the pip output below, or add `pymupdf` to requirements.txt.")
+            st.code(out or "(no output)", language="text")
+        st.markdown("**Permanent fix:** add this line to **requirements.txt** (repo root or next to the app), "
+                    "push to GitHub, then *Reboot app*:\n\n```\npymupdf\n```\n"
+                    "(The install button above may need to be pressed again after each reboot.) "
                     "Running locally instead? Use `pip install pymupdf`.")
         return
     st.title("✂️ Invoice PDF Editor")
