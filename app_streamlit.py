@@ -12,6 +12,7 @@ print_gui.py, .env (NEXUS_USER / NEXUS_PASS).
 For the Dispatch process (sidebar) also: dispatched_step.py, dispatched_loop.py.
 For the Orders process (reopen + HAWB + approve + sign) also: orders_step.py, infornexus_login2.py
 and NEXUS_USER_2 / NEXUS_PASS_2 in .env.
+For the Invoice Page-1 Editor (delete word + change manufacturer address) also: pdf_page1_editor.py and `pip install pymupdf`.
 """
 import hashlib
 import json
@@ -645,7 +646,12 @@ def orders_page():
 # ---------------------------------------------------------------- page
 MODE_PDF, MODE_DISPATCH = "🧾 Invoice PDF", "🚚 Dispatch (validate + approve)"
 MODE_ORDERS = "📦 Orders (reopen + HAWB + approve)"
-mode = st.radio("Process", [MODE_PDF, MODE_DISPATCH, MODE_ORDERS], horizontal=True, label_visibility="collapsed")
+MODE_EDIT = "✂️ Invoice Page-1 Editor"
+mode = st.radio("Process", [MODE_PDF, MODE_DISPATCH, MODE_ORDERS, MODE_EDIT], horizontal=True, label_visibility="collapsed")
+if mode == MODE_EDIT:                          # no Nexus login needed - pure PDF editing
+    from pdf_page1_editor import render_invoice_editor
+    render_invoice_editor()
+    st.stop()
 if mode == MODE_DISPATCH:
     st.title("🚚 Nexus Dispatch Robot")
     st.caption("Upload the Excel (INV.NO. + PO Number) → for each invoice the robot searches one PO in "
