@@ -8,7 +8,7 @@ Edits a (Wellcorp / adidas-style) shipment invoice PDF:
    3. adds the signature block ("For and on behalf of ...", Authorized Signature line,
       "This document has been digitally signed and authorized by ...")
 
-PACKING LIST (-PL.pdf): only the "Actual Manufacturer" address on page 1 is changed (no word delete, no signature).
+PACKING LIST (-PL.pdf): only the "Actual Manufacturer" address on page 1 is changed (no word delete, no signature).f
 
 All other pages / graphics (boxes, corner marks, lines) are left untouched.
 Requires:  pip install pymupdf
@@ -335,7 +335,7 @@ def render_invoice_editor():
         results.append((f.name, f.getvalue(), data, done, warns, kind))
 
     for name, orig, data, done, warns, kind in results:
-        out_name = f"{Path(name).stem}_edited.pdf"
+        out_name = f"{Path(name).stem}.pdf"
         with st.expander(f"📄 {name}  ·  {'Packing list - address only' if kind == 'pl' else 'Invoice'}",
                          expanded=len(results) == 1):
             for m in done:
@@ -360,6 +360,6 @@ def render_invoice_editor():
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             for name, _, data, _, _, _ in results:
-                z.writestr(f"{Path(name).stem}_edited.pdf", data)
+                z.writestr(f"{Path(name).stem}.pdf", data)
         st.download_button("⬇ Download all (ZIP)", buf.getvalue(), file_name="edited_invoices.zip",
                            mime="application/zip", key=f"{k}_dl_zip")
