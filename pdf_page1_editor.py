@@ -22,8 +22,11 @@ import streamlit as st
 
 try:
     import pymupdf as fitz          # new import name
-except ImportError:                 # older PyMuPDF
-    import fitz
+except ImportError:
+    try:
+        import fitz                 # older PyMuPDF
+    except ImportError:             # not installed: the app keeps working, the editor tab explains what to do
+        fitz = None
 
 DEFAULT_WORD = "Shipment"
 DEFAULT_SIGN_COMPANY = "WELLCORP HOLDINGS TRADING HK LTD"
@@ -253,6 +256,13 @@ def preview_png(pdf_bytes, dpi=130, last=False):
 # ---------------------------------------------------------------------------------- Streamlit UI
 def render_invoice_editor():
     k = "inv1"
+    if fitz is None:
+        st.title("✂️ Invoice PDF Editor")
+        st.error("The PDF library **PyMuPDF** is not installed on this server.")
+        st.markdown("Add this line to **requirements.txt** (the file next to the app in your repository), "
+                    "then reboot / redeploy the app:\n\n```\npymupdf\n```\n"
+                    "Running locally instead? Use `pip install pymupdf`.")
+        return
     st.title("✂️ Invoice PDF Editor")
     st.caption("Upload invoice PDF(s). On **page 1** the app (1) deletes a word from the title "
                "(e.g. *Shipment Invoice as of ...* → *Invoice as of ...*) and (2) replaces the **Actual Manufacturer** "
