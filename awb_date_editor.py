@@ -194,6 +194,19 @@ def combine_many(pairs):
     return out.getvalue()
 
 
+def combine_for_print(dhl_list, fedex_list):
+    """ONE PDF for printing: the LAST page of every DHL file, then the FIRST page of every FedEx file.
+    No pairing - any number of DHL and FedEx files."""
+    w = PdfWriter()
+    for d in dhl_list:
+        w.add_page(PdfReader(io.BytesIO(d)).pages[-1])
+    for f in fedex_list:
+        w.add_page(PdfReader(io.BytesIO(f)).pages[0])
+    out = io.BytesIO()
+    w.write(out)
+    return out.getvalue()
+
+
 # ------------------------------------------------------------------ streamlit UI
 def _preview_png(pdf_bytes, page_no=0, zoom=1.6):
     """PNG of one page (needs pymupdf; returns None when it is not installed)."""
@@ -244,25 +257,14 @@ def render_awb_editor():
 
     dhl_names = sorted(n for n, c in carriers.items() if c == "DHL")
     fdx_names = sorted(n for n, c in carriers.items() if c == "FedEx")
-    combine = st.checkbox("Also combine: DHL last page + FedEx first page (every DHL gets a FedEx)", value=False,
-                          disabled=not (dhl_names and fdx_names),
-                          help="Pairs the DHL and FedEx files one by one (sorted by file name). You can change the pairs.")
-    if not (dhl_names and fdx_names):
-        st.caption("Combine option needs at least one DHL and one FedEx PDF uploaded.")
-    pairs, merge_all = [], False
+    combine = st.checkbox("Also make ONE PDF for printing: DHL last pages + FedEx first pages", value=False,
+                          disabled=not (dhl_names or fdx_names),
+                          help="Every uploaded DHL file gives its last page, every FedEx file gives its first page. "
+                               "No pairing needed.")
     if combine:
-        st.caption("Pairs (auto: 1st DHL ↔ 1st FedEx, 2nd ↔ 2nd ... by file name). Change a FedEx if the match is wrong:")
-        for i, dn in enumerate(dhl_names):
-            k1, k2 = st.columns(2)
-            k1.text_input("DHL file (last page)", dn, disabled=True, key=f"awb_pd_{i}_{dn}")
-            fx = k2.selectbox("FedEx file (first page)", fdx_names, index=min(i, len(fdx_names) - 1),
-                              key=f"awb_pf_{i}_{dn}")
-            pairs.append((dn, fx))
-        if len(dhl_names) != len(fdx_names):
-            st.warning(f"{len(dhl_names)} DHL file(s) but {len(fdx_names)} FedEx file(s) - check the pairs above.")
-        if len({fx for _, fx in pairs}) < len(pairs):
-            st.warning("The same FedEx file is used in more than one pair.")
-        merge_all = st.checkbox("Also put ALL pairs into one single PDF", value=False)
+        st.caption(f"Print file = {len(dhl_names)} DHL page(s) (last page of each DHL file, sorted by name) "
+                   f"followed by {len(fdx_names)} FedEx page(s) (first page of each FedEx file) "
+                   f"= {len(dhl_names) + len(fdx_names)} pages.")
 
     if st.button("✏️ Change date", type="primary"):
         results, outputs, name_map = [], {}, {}
@@ -278,18 +280,12 @@ def render_awb_editor():
             except Exception as e:
                 results.append({"file": name, "old": "-", "new": "-", "replacements": 0, "check": f"❌ {e}"})
         if combine:
-            done = []
-            for dn, fx in pairs:
-                if dn in name_map and fx in name_map:
-                    cname = f"COMBINED_{dn[:-4]}__{fx[:-4]}.pdf"
-                    outputs[cname] = combine_pdfs(outputs[name_map[dn]], outputs[name_map[fx]])
-                    done.append((outputs[name_map[dn]], outputs[name_map[fx]]))
-                    results.append({"file": cname, "old": "-", "new": "-", "replacements": 0,
-                                    "check": "✅ combined (DHL last page + FedEx first page)"})
-            if merge_all and done:
-                outputs["COMBINED_ALL.pdf"] = combine_many(done)
-                results.append({"file": "COMBINED_ALL.pdf", "old": "-", "new": "-", "replacements": 0,
-                                "check": f"✅ all {len(done)} pairs in one PDF ({len(done) * 2} pages)"})
+            d_out = [outputs[name_map[n]] for n in dhl_names if n in name_map]
+            f_out = [outputs[name_map[n]] for n in fdx_names if n in name_map]
+            if d_out or f_out:
+                outputs["COMBINED_PRINT.pdf"] = combine_for_print(d_out, f_out)
+                results.append({"file": "COMBINED_PRINT.pdf", "old": "-", "new": "-", "replacements": 0,
+                                "check": f"✅ {len(d_out)} DHL last page(s) + {len(f_out)} FedEx first page(s)"})
         st.session_state["awb_out"] = (outputs, results)
 
     res = st.session_state.get("awb_out")
