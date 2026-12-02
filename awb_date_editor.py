@@ -194,14 +194,19 @@ def combine_many(pairs):
     return out.getvalue()
 
 
-def combine_for_print(dhl_list, fedex_list):
-    """ONE PDF for printing: the LAST page of every DHL file, then the FIRST page of every FedEx file.
-    No pairing - any number of DHL and FedEx files."""
+def _order_key(name):
+    """Sort by the invoice number in the file name (SC260503 ...), then by name."""
+    m = re.search(r"SC(\d+)", name, re.I)
+    return (int(m.group(1)) if m else 10 ** 12, name.lower())
+
+
+def combine_for_print(items):
+    """ONE PDF for printing, in invoice order (SC260501, SC260502, ...) with DHL and FedEx mixed together.
+    items = [(file_name, carrier, pdf_bytes), ...]; DHL gives its LAST page, FedEx gives its FIRST page."""
     w = PdfWriter()
-    for d in dhl_list:
-        w.add_page(PdfReader(io.BytesIO(d)).pages[-1])
-    for f in fedex_list:
-        w.add_page(PdfReader(io.BytesIO(f)).pages[0])
+    for name, carrier, data in sorted(items, key=lambda x: _order_key(x[0])):
+        pages = PdfReader(io.BytesIO(data)).pages
+        w.add_page(pages[-1] if carrier == "DHL" else pages[0])
     out = io.BytesIO()
     w.write(out)
     return out.getvalue()
@@ -262,9 +267,12 @@ def render_awb_editor():
                           help="Every uploaded DHL file gives its last page, every FedEx file gives its first page. "
                                "No pairing needed.")
     if combine:
-        st.caption(f"Print file = {len(dhl_names)} DHL page(s) (last page of each DHL file, sorted by name) "
-                   f"followed by {len(fdx_names)} FedEx page(s) (first page of each FedEx file) "
-                   f"= {len(dhl_names) + len(fdx_names)} pages.")
+        order = sorted(dhl_names + fdx_names, key=_order_key)
+        labels = []
+        for n in order:
+            m = re.search(r"SC\d+", n, re.I)
+            labels.append(f"{m.group(0) if m else n} ({'DHL' if carriers[n] == 'DHL' else 'FedEx'})")
+        st.caption(f"Print file = {len(order)} pages in invoice order: " + " → ".join(labels))
 
     if st.button("✏️ Change date", type="primary"):
         results, outputs, name_map = [], {}, {}
@@ -280,12 +288,12 @@ def render_awb_editor():
             except Exception as e:
                 results.append({"file": name, "old": "-", "new": "-", "replacements": 0, "check": f"❌ {e}"})
         if combine:
-            d_out = [outputs[name_map[n]] for n in dhl_names if n in name_map]
-            f_out = [outputs[name_map[n]] for n in fdx_names if n in name_map]
-            if d_out or f_out:
-                outputs["COMBINED_PRINT.pdf"] = combine_for_print(d_out, f_out)
+            items = [(n, carriers[n], outputs[name_map[n]]) for n in dhl_names + fdx_names if n in name_map]
+            if items:
+                outputs["COMBINED_PRINT.pdf"] = combine_for_print(items)
+                nd = sum(1 for _, c, _ in items if c == "DHL")
                 results.append({"file": "COMBINED_PRINT.pdf", "old": "-", "new": "-", "replacements": 0,
-                                "check": f"✅ {len(d_out)} DHL last page(s) + {len(f_out)} FedEx first page(s)"})
+                                "check": f"✅ {len(items)} pages in invoice order ({nd} DHL + {len(items) - nd} FedEx)"})
         st.session_state["awb_out"] = (outputs, results)
 
     res = st.session_state.get("awb_out")
