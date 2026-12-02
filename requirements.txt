@@ -4,3 +4,4 @@ openpyxl
 playwright
 python-dotenv
 pymupdf
+pypdf
