@@ -258,7 +258,6 @@ def render_awb_editor():
     mon = MONTHS[new_d.month - 1]
     c2.caption(f"Will print as: DHL `{new_d:%Y-%m-%d}` and `DD:{new_d.day:02d}-{mon}-{new_d.year}` · "
                f"FedEx `{new_d.day:02d}{mon}{new_d.year % 100:02d}`")
-    suffix = st.checkbox("Add the new date to the file name (e.g. `..._20261201.pdf`)", value=False)
 
     dhl_names = sorted(n for n, c in carriers.items() if c == "DHL")
     fdx_names = sorted(n for n, c in carriers.items() if c == "FedEx")
@@ -280,7 +279,7 @@ def render_awb_editor():
             try:
                 out, n, old = change_awb_date(b, new_d)
                 ok = n > 0 and (old == new_d or not date_found_in(out, old))
-                out_name = name[:-4] + f"_{new_d:%Y%m%d}.pdf" if suffix else name
+                out_name = name                      # keep the original file name
                 outputs[out_name] = out
                 name_map[name] = out_name
                 results.append({"file": name, "old": old.strftime("%d %b %Y"), "new": new_d.strftime("%d %b %Y"),
