@@ -146,6 +146,16 @@ def render_packing_plan(other_busy: bool = False):
         st.error(f"The Packing Plan project was not found. Put the folder `rpa_packing_plan` (from rpa_packing_plan.zip) "
                  f"next to app_streamlit.py - expected `{BACKEND_FILE}`.")
         return
+    need = ["rpa_worker.py", "main.py", "core/config.py", "core/browser.py", "core/step.py", "core/logger.py",
+            "core/progress.py", "core/gateway.py", "core/session_guard.py", "core/__init__.py", "steps/__init__.py",
+            "steps/login.py", "steps/navigate.py", "steps/order_search.py", "steps/invoice_packing.py",
+            "steps/item_packing.py", "steps/find_order.py", "config/carton_map.json"]
+    missing = [f for f in need if not (PK_DIR / f).exists()]
+    if missing:
+        st.error("The `rpa_packing_plan` folder is incomplete - these files are missing: " + ", ".join(f"`{m}`" for m in missing)
+                 + ". Copy the WHOLE project folder (e.g. from the zip) into your repo / app folder, and make sure "
+                   "they are committed (check .gitignore).")
+        return
     try:
         bk = _backend()
     except Exception as e:  # noqa: BLE001
@@ -157,7 +167,7 @@ def render_packing_plan(other_busy: bool = False):
     settings = bk.load_settings()
     env = bk.env_status()
     if not env["credentials"]:
-        st.error("Nexus login is missing: set NEXUS_USERNAME / NEXUS_PASSWORD (or NEXUS_USER / NEXUS_PASS) in `.env` "
+        st.error("Nexus login is missing: set NEXUS_USER_3 / NEXUS_PASS_3 in `.env` "
                  "next to this app, or in Secrets on Streamlit Cloud.")
 
     left, right = st.columns([1, 1.4], gap="large")

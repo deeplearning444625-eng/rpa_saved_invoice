@@ -15,7 +15,7 @@ and NEXUS_USER_2 / NEXUS_PASS_2 in .env.
 For the AWB Date Editor (DHL / FedEx label date) also: awb_date_editor.py and `pip install pypdf`.
 For the Invoice Page-1 Editor (delete word + change manufacturer address) also: pdf_page1_editor.py and `pip install pymupdf`.
 For the Packing Plan process (raw packing plan -> cartons -> Nexus Packing Plan) also: packing_plan_page.py and the folder
-rpa_packing_plan/ (from rpa_packing_plan.zip) next to this file. It uses NEXUS_USERNAME / NEXUS_PASSWORD, or falls back to NEXUS_USER / NEXUS_PASS.
+rpa_packing_plan/ (from rpa_packing_plan.zip) next to this file. It logs in with NEXUS_USER_3 / NEXUS_PASS_3 (+ optional NEXUS_ACCESS_CODE_3) in .env.
 """
 import hashlib
 import json
@@ -52,7 +52,7 @@ st.set_page_config(page_title="Nexus Invoice PDF Robot", page_icon="🧾", layou
 try:
     for _k in ("NEXUS_USER", "NEXUS_PASS", "NEXUS_URL", "NEXUS_ACCESS_CODE",
                "NEXUS_USER_2", "NEXUS_PASS_2", "NEXUS_ACCESS_CODE_2",
-               "NEXUS_USERNAME", "NEXUS_PASSWORD", "GEMINI_API_KEY", "AI_MODEL", "AI_LANG"):   # last 5: Packing Plan robot
+               "NEXUS_USER_3", "NEXUS_PASS_3", "NEXUS_ACCESS_CODE_3", "GEMINI_API_KEY", "AI_MODEL", "AI_LANG"):   # Packing Plan robot = account 3
         if _k in st.secrets:
             os.environ[_k] = str(st.secrets[_k])
 except Exception:
