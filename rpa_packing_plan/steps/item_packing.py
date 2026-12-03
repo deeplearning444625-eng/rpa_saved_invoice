@@ -796,6 +796,12 @@ class ItemPackingStep(Step):
             except Exception:
                 return "?"
 
+        # Nexus can be slow: after the click wait (polling) until the Order Selection page really shows up.
+        # PACKING_PAGE_WAIT_S = seconds to wait after the FIRST click (default 90) - the page is not clicked again meanwhile.
+        try:
+            wait_ms = max(10, int(float(os.getenv("PACKING_PAGE_WAIT_S", "90")))) * 1000
+        except ValueError:
+            wait_ms = 90000
         first = True
         for ci, link in enumerate(cands[:2], 1):          # no endless retrying: 2 candidates x 2 ways of clicking
             self.log.info(f"    link candidate {ci}/{min(len(cands), 2)}: {say(link)}")
@@ -816,7 +822,7 @@ class ItemPackingStep(Step):
                 except Exception as e:  # noqa: BLE001
                     self.log.warning(f"    {method}: {str(e).splitlines()[0][:150]}")
                     continue
-                if self._order_selection_loaded(20000 if first else 8000):
+                if self._order_selection_loaded(wait_ms if first else min(wait_ms, 30000)):
                     self.page.wait_for_timeout(500)
                     self.log.info(f"    Order Selection page loaded ({method})")
                     return
@@ -826,7 +832,7 @@ class ItemPackingStep(Step):
         self.log.warning("Left menu did not work - trying the Back button")
         try:
             self.last_visible(_btn("Back"), timeout=5000).click(no_wait_after=True)
-            if self._order_selection_loaded(30000):
+            if self._order_selection_loaded(wait_ms):
                 self.page.wait_for_timeout(500)
                 self.log.info("    Order Selection page loaded (Back button)")
                 return
