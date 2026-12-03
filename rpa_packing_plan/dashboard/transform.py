@@ -86,10 +86,12 @@ def _fmt(d: Decimal) -> str:
 # --------------------------------------------------------------------------- carton map
 def load_carton_map() -> tuple[dict, str]:
     """-> ({(l, w, h): tac}, error)."""
+    # normally <project>/config/carton_map.json; also accepted one folder up (next to the Streamlit app)
+    path = next((p for p in (CARTON_MAP_FILE, ROOT.parent / "config" / "carton_map.json") if p.exists()), CARTON_MAP_FILE)
     try:
-        doc = json.loads(CARTON_MAP_FILE.read_text("utf-8"))
+        doc = json.loads(path.read_text("utf-8"))
     except FileNotFoundError:
-        return {}, "config/carton_map.json is missing - put it next to main.py in a 'config' folder"
+        return {}, f"carton_map.json is missing - it must be at: {CARTON_MAP_FILE}"
     except Exception as e:  # noqa: BLE001
         return {}, f"config/carton_map.json is not valid JSON ({e})"
     out: dict = {}
@@ -321,7 +323,7 @@ def parse_packing_plan(raw: bytes, mapping: dict | None = None) -> dict:
                     gw, src = calc, "NW + carton weight"
                 else:
                     errs.append("No gross weight and no carton weight to calculate it")
-                nw = _up1(nw)  # NW is rounded up to 0.1 kg AFTER the GW cross-check, which uses the exact sum
+                nw = _r1(nw)  # NW = the Excel sum, rounded normally to 0.1 kg (NOT up) - AFTER the GW cross-check, which uses the exact sum
                 if gw is not None and gw <= nw:
                     errs.append(f"Gross weight {_fmt(gw)} must be bigger than net weight {_fmt(nw)}")
             no = i
