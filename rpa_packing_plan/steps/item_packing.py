@@ -797,9 +797,9 @@ class ItemPackingStep(Step):
                 return "?"
 
         first = True
-        for ci, link in enumerate(cands[:4], 1):
-            self.log.info(f"    link candidate {ci}/{min(len(cands), 4)}: {say(link)}")
-            for method in ("click", "force", "js", "mouse"):
+        for ci, link in enumerate(cands[:2], 1):          # no endless retrying: 2 candidates x 2 ways of clicking
+            self.log.info(f"    link candidate {ci}/{min(len(cands), 2)}: {say(link)}")
+            for method in ("click", "js"):
                 try:
                     link.scroll_into_view_if_needed(timeout=3000)
                     if method == "click":
@@ -816,7 +816,7 @@ class ItemPackingStep(Step):
                 except Exception as e:  # noqa: BLE001
                     self.log.warning(f"    {method}: {str(e).splitlines()[0][:150]}")
                     continue
-                if self._order_selection_loaded(30000 if first else 10000):
+                if self._order_selection_loaded(20000 if first else 8000):
                     self.page.wait_for_timeout(500)
                     self.log.info(f"    Order Selection page loaded ({method})")
                     return
@@ -832,7 +832,14 @@ class ItemPackingStep(Step):
                 return
         except Exception as e:  # noqa: BLE001
             self.log.warning(f"    Back button: {str(e).splitlines()[0][:150]}")
-        raise RuntimeError("Could not open Order Selection (left menu and Back button did nothing)")
+        info = []
+        for fr in self.page.frames:
+            try:
+                info.append(f"{fr.url[-70:]} jumpToStep={fr.evaluate('typeof jumpToStep')}")
+            except Exception:
+                info.append(f"{fr.url[-70:]} (not readable)")
+        raise RuntimeError("Could not open Order Selection (left menu and Back button did nothing). "
+                           f"Page: {self.page.url[-90:]} | frames: {' ; '.join(info)[:400]}")
 
     def _click_preview(self):
         self.log.info("23/23 Click Preview")
