@@ -1,0 +1,153 @@
+"""Invoice flow, last step: pack every carton of the invoice, then click Preview once.
+
+Crash protection:
+  * after each carton is packed it is saved with mark_carton_done() (core/progress.py)
+  * Bad gateway pages are refreshed (core/gateway.py)
+  * resume=True (set by rpa_worker.py): the Packing Plan was reopened after a crash; the carton file then holds
+    only the cartons that are NOT done yet, so the step first does Order Selection for the first of them and
+    then continues the normal loop.
+"""
+import json
+import time
+from pathlib import Path
+
+from core.gateway import refresh_if_gateway_error
+from core.progress import mark_carton_done
+from steps.item_packing import ItemPackingStep
+from steps.order_search import ORDER_SELECTION_PAGE, OrderSelectionStep
+
+
+# only exist on the Item Packing page (its 'Bulk Pack' / 'Free Pack' tabs) - same markers PreviewStep uses
+ITEM_PACKING_MARKERS = [":text-is('Bulk Pack')", ":text-is('Free Pack')"]
+
+
+class InvoicePackingStep(ItemPackingStep):
+    name = "Step 4 - Item Packing (every carton of the invoice, then Preview)"
+
+    resume = False     # set by rpa_worker.py when continuing a plan that crashed part-way
+    done_pos = ()      # POs of the cartons that are already packed (only used with resume)
+    done_count = 0     # number of cartons already packed (only for the "Carton 4/7" log numbers)
+
+    def _gateway_ok(self) -> None:
+        """Bad gateway on the current page? Refresh until it loads. Otherwise nothing happens."""
+        refresh_if_gateway_error(self.page, self.log)
+
+    def _wait_item_packing(self, timeout_s: int = 90) -> None:
+        """Order Selection (Next > Next) can be slow, and the page after it may still be loading. Wait until the
+        Item Packing page is really open before pack_carton looks for its fields. If it never opens, say which
+        page the bot is on instead of the vague 'No visible element for textarea'."""
+        end = time.time() + timeout_s
+        while time.time() < end:
+            try:
+                self.ensure_active()
+            except Exception:
+                pass
+            if self._now(ITEM_PACKING_MARKERS):
+                return
+            refresh_if_gateway_error(self.page, self.log)   # Bad gateway while waiting? refresh, else skipped
+            self.page.wait_for_timeout(500)
+        raise RuntimeError(
+            f"Item Packing page did not open within {timeout_s}s - the bot is still on another page. "
+            f"URL: {self.page.url} | Page says: {self.page_text()}"
+        )
+
+    def _select_orders(self, pos, selected_before) -> None:
+        self.first_visible(ORDER_SELECTION_PAGE, timeout=30000)
+        sel = OrderSelectionStep(self.page, self.cfg, self.log)
+        sel.pos = pos
+        sel.selected_before = selected_before
+        sel.run()
+
+    def run(self):
+        path = Path(self.cfg.cartons_file)
+        try:
+            cartons = json.loads(path.read_text("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Carton file {path} could not be read ({e})")
+        if not cartons:
+            raise RuntimeError(f"Carton file {path} has no cartons")
+        many = (len(cartons) + self.done_count) > 1
+        n = len(cartons)
+        off = self.done_count                   # shown numbers: carton (i + off) of (n + off)
+        done_pos = set(self.done_pos)
+
+        if self.resume:
+            first = [p for p in cartons[0]["pos"] if p]
+            self.log.info(f"[bold yellow]Resume: {off} carton(s) already packed - Order Selection for carton "
+                          f"{1 + off}/{n + off} ({len(first)} PO)[/bold yellow]")
+            self._gateway_ok()
+            self._go_order_selection()
+            self._gateway_ok()
+            self._select_orders(first, len(done_pos))
+
+        for i, c in enumerate(cartons, 1):
+            self._gateway_ok()
+            self._wait_item_packing()          # be sure we are on the Item Packing page before filling it
+            pos = [p for p in c["pos"] if p]
+            self.log.info(f"[bold]=== Carton {i + off}/{n + off} (no {c.get('no', i + off)}) - {c['pkg']} - {len(pos)} PO ===[/bold]")
+            # the base class reads its inputs from cfg (frozen dataclass -> same trick main.py uses)
+            object.__setattr__(self.cfg, "pkg_code", c["pkg"])
+            object.__setattr__(self.cfg, "net_weight", str(c["nw"]))
+            object.__setattr__(self.cfg, "gross_weight", str(c["gw"]))
+            object.__setattr__(self.cfg, "only_pos", ",".join(pos) if many else "")
+            self.expect_qty = c.get("qty")
+
+            self.pack_carton()                 # tick this carton's POs ... 21/23 UPDATE
+            mark_carton_done(c)                # saved: a crash on a later carton will NOT redo this one
+            self._gateway_ok()
+            if i < n:                          # more cartons: back to Order Selection for the next one
+                self._go_order_selection()     # 22/23 left menu > Order Selection
+                self._gateway_ok()
+                nxt = [p for p in cartons[i]["pos"] if p]   # next carton: ITS POs only > Next > Next > Item Packing
+                self.log.info(f"Carton {i + off}/{n + off} done - Order Selection for carton {i + off + 1}/{n + off} ({len(nxt)} PO)")
+                earlier = done_pos | {p for cc in cartons[:i] for p in cc["pos"] if p}
+                self._select_orders(nxt, len(earlier))   # earlier cartons stay selected
+            else:                              # LAST carton: no Order Selection (22/23) - Preview on this same page
+                self.log.info(f"Carton {i + off}/{n + off} done - last carton, Preview on this same page")
+                self._wait_no_mask(15000)      # after UPDATE a 'please wait' mask can still cover the page
+                self.page.wait_for_timeout(500)
+
+        self.log.info(f"All {n + off} carton(s) packed")
+        if getattr(self, "skip_preview", False):  # loop worker: Preview is its own step (PreviewStep)
+            return None
+        return self._click_preview()
+
+
+class PreviewStep(ItemPackingStep):
+    """Last step of an invoice: click Preview and WAIT until the Preview page is really open.
+    Only after this does the bot loop back to Step 2 for the next invoice."""
+    name = "Step 5 - Preview (invoice finished)"
+
+    # only exists on the Item Packing page (its 'Bulk Pack' tab)
+    ITEM_PACKING_ONLY = [":text-is('Bulk Pack')", ":text-is('Free Pack')"]
+
+    def run(self):
+        self.ensure_active()
+        self._wait_no_mask(15000)               # after UPDATE a 'please wait' mask can still cover the page
+        try:
+            target = self._click_preview()      # same page as the last UPDATE; follows a new tab if one opens
+        except Exception as e:  # noqa: BLE001
+            # safety net: no usable Preview button on this page -> go via Order Selection like the old flow did
+            self.log.warning(f"Preview not clickable on this page ({str(e).splitlines()[0][:120]}) - trying via Order Selection")
+            self._go_order_selection()
+            target = self._click_preview()
+        page = target or self.page
+        self.page = page
+        for attempt in (1, 2):
+            for _ in range(60):                 # up to 15 s per attempt
+                self.ensure_active()
+                if not self._now(self.ITEM_PACKING_ONLY):
+                    break
+                self.page.wait_for_timeout(250)
+            else:
+                if attempt == 1:
+                    self.log.warning("Still on Item Packing - clicking Preview again")
+                    again = self._click_preview()
+                    self.page = again or self.page
+                    continue
+                raise RuntimeError("Preview page did not open")
+            break
+        self.page.wait_for_load_state("domcontentloaded")
+        self.page.wait_for_timeout(1000)
+        self.log.info("[bold green]Preview page open - invoice finished[/bold green]")
+        return self.page
