@@ -1,0 +1,488 @@
+"""
+Streamlit page for the Infor Nexus PACKING PLAN robot (rpa_packing_plan).
+
+Used by app_streamlit.py:
+
+    from packing_plan_page import render_packing_plan, is_busy
+    render_packing_plan(other_busy=...)
+
+Needs the folder `rpa_packing_plan/` (the project from rpa_packing_plan.zip) next to app_streamlit.py.
+All logic (job queue, runner, Excel transform, health checks) comes from rpa_packing_plan/dashboard/backend.py -
+the same code the standalone Flask dashboard uses, so both UIs always agree.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+BASE = Path(__file__).parent
+PK_DIR = BASE / "rpa_packing_plan"
+BACKEND_FILE = PK_DIR / "dashboard" / "backend.py"
+BACKEND_NAME = "pk_backend"
+IS_WINDOWS = os.name == "nt"
+
+STATUS_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ done", "failed": "❌ failed",
+               "stopped": "⏹ stopped", "invalid": "⚠️ invalid"}
+
+
+# ---------------------------------------------------------------- backend (loaded once per server process)
+@st.cache_resource(show_spinner="Starting the Packing Plan engine...")
+def _backend():
+    """The backend creates the job database and ONE background runner thread, so it must exist only once."""
+    if BACKEND_NAME in sys.modules:
+        return sys.modules[BACKEND_NAME]
+    spec = importlib.util.spec_from_file_location(BACKEND_NAME, BACKEND_FILE)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[BACKEND_NAME] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(BACKEND_NAME, None)
+        raise
+    return mod
+
+
+def is_busy() -> bool:
+    """True while the packing robot has work in progress. Never loads the backend by itself (cheap for other pages)."""
+    m = sys.modules.get(BACKEND_NAME)
+    if m is None:
+        return False
+    try:
+        return m.runner.state() != "idle"
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- helpers
+def _parse_raw(bk, raw: bytes) -> dict:
+    """Raw buyer packing plan -> cartons. If the fixed header names do not match, AI (if set up) looks for the columns."""
+    res = bk.tf.parse_packing_plan(raw)
+    if str(res.get("error", "")).startswith("No header row found"):
+        ready, why = bk.ai.status()
+        if ready:
+            try:
+                m = bk.ai.map_columns(raw)
+                r2 = bk.tf.parse_packing_plan(raw, m) if m else {"error": "AI could not find the columns"}
+                if not r2.get("error"):
+                    r2["warnings"] = [f"AI found the columns in sheet '{m['sheet']}', header row {m['header_row']} "
+                                      "- check the preview before you queue"] + r2.get("warnings", [])
+                    res = r2
+            except Exception as e:  # noqa: BLE001
+                res["error"] += f" (AI column search failed: {e})"
+        else:
+            res["error"] += f" Tip: {why[0].lower() + why[1:]} so AI can read other layouts."
+    return res
+
+
+def _cartons_df(res: dict, only_problems: bool) -> pd.DataFrame:
+    rows = []
+    for inv in res["invoices"]:
+        for c in inv["cartons"]:
+            bad = bool(c["errors"])
+            if only_problems and not (bad or c["warnings"]):
+                continue
+            rows.append({
+                "invoice": inv["invoice"], "carton": str(c["no"]), "POs": len(c["pos"]),
+                "size": c["size"], "TAC": c["tac"], "qty": c["qty"], "NW": c["nw"], "GW": c["gw"],
+                "check": ("❌ " + "; ".join(c["errors"])) if bad else
+                         (("⚠️ " + "; ".join(c["warnings"])) if c["warnings"] else "✅ OK"),
+            })
+    return pd.DataFrame(rows)
+
+
+def _jobs_df(bk, jobs: list[dict]) -> pd.DataFrame:
+    rows = []
+    for j in jobs:
+        t = j.get("timings") or {}
+        rows.append({
+            "id": j["id"], "invoice": j.get("invoice") or "", "cartons": j.get("carton") or "",
+            "POs": j.get("po_count", 0), "pkg": j.get("pkg") or "", "NW": j.get("nw") or "", "GW": j.get("gw") or "",
+            "customer": j.get("customer") or "", "country": j.get("country") or "",
+            "status": STATUS_ICON.get(j["status"], j["status"]),
+            "seconds": t.get("total", ""), "message": j.get("message") or "",
+        })
+    return pd.DataFrame(rows)
+
+
+def _shot_path(bk, jid: int):
+    r = bk.q("SELECT shot FROM jobs WHERE id=?", (jid,))
+    if r and r[0]["shot"]:
+        p = Path(r[0]["shot"])
+        p = (p if p.is_absolute() else bk.ROOT / p).resolve()
+        if p.is_file() and (bk.ROOT / "screenshots").resolve() in p.parents:   # only our own screenshots folder
+            return p
+    return None
+
+
+def _read_log(bk, jid: int) -> str:
+    p = bk.JOB_LOGS / f"job_{jid}.log"
+    return p.read_text("utf-8", errors="replace") if p.exists() else ""
+
+
+def _show_health(h: dict):
+    icon = {"ok": "🟢", "off": "⚪", "warn": "🟠", "bad": "🔴"}
+    for c in h["checks"]:
+        line = f"{icon[c['state']]} **{c['label']}** - {c['detail']}"
+        if c["hint"]:
+            line += f"  \n&nbsp;&nbsp;&nbsp;&nbsp;↳ {c['hint']}"
+        st.markdown(line)
+    st.caption(f"Checked {h['checked_at']}")
+
+
+# ---------------------------------------------------------------- the page
+def render_packing_plan(other_busy: bool = False):
+    st.title("📋 Nexus Packing Plan Robot")
+    st.caption("Upload the buyer's packing plan → cartons are split and sizes become TAC codes → the robot creates the "
+               "Packing Plan of each invoice in Infor Nexus: every carton is packed, then Preview.")
+
+    if not BACKEND_FILE.exists():
+        st.error(f"The Packing Plan project was not found. Put the folder `rpa_packing_plan` (from rpa_packing_plan.zip) "
+                 f"next to app_streamlit.py - expected `{BACKEND_FILE}`.")
+        return
+    try:
+        bk = _backend()
+    except Exception as e:  # noqa: BLE001
+        st.error(f"The Packing Plan engine could not start: {e}")
+        return
+
+    state = bk.runner.state()
+    busy = state != "idle"                      # running / pausing / stopping / ready (between two jobs)
+    settings = bk.load_settings()
+    env = bk.env_status()
+    if not env["credentials"]:
+        st.error("Nexus login is missing: set NEXUS_USERNAME / NEXUS_PASSWORD (or NEXUS_USER / NEXUS_PASS) in `.env` "
+                 "next to this app, or in Secrets on Streamlit Cloud.")
+
+    left, right = st.columns([1, 1.4], gap="large")
+
+    # ================================================================ left: packing plan, options, run
+    with left:
+        st.subheader("1 · Packing plan")
+        src = st.radio("Source", ["Raw buyer packing plan", "Bot template (Excel)"], horizontal=True,
+                       key="pk_src", disabled=busy or other_busy)
+
+        if src == "Raw buyer packing plan":
+            up = st.file_uploader("Buyer's packing plan (.xlsx) - cartons, sizes and weights are found automatically",
+                                  type=["xlsx", "xlsm"], key="pk_raw", disabled=busy or other_busy)
+            if up is not None:
+                key = f"{up.name}-{up.size}"
+                if st.session_state.get("pk_raw_key") != key:             # parse only once, not on every refresh
+                    raw = up.getvalue()
+                    bk.UPLOADS.mkdir(parents=True, exist_ok=True)
+                    (bk.UPLOADS / f"{datetime.now():%Y%m%d_%H%M%S}_raw_{Path(up.name).name}").write_bytes(raw)
+                    with st.spinner("Reading the packing plan..."):
+                        res = _parse_raw(bk, raw)
+                    res["filename"] = Path(up.name).name
+                    st.session_state.update(pk_raw_key=key, pk_res=res, pk_queued_msg=None)
+            else:
+                for k in ("pk_raw_key", "pk_res"):
+                    st.session_state.pop(k, None)
+
+            res = st.session_state.get("pk_res")
+            if res and res.get("error"):
+                st.error(res["error"])
+            elif res:
+                t = res["totals"]
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Invoices", t["invoices"])
+                m2.metric("Ready", t["invoices_ok"])
+                m3.metric("Cartons", t["cartons"])
+                m4.metric("Problems", t["problems"])
+                st.caption(f"Sheet `{res['sheet']}`, header row {res['header_row']}. "
+                           + ("Columns: " + ", ".join(f"{k} = {v}" for k, v in res["columns"].items())
+                              if res.get("columns") else ""))
+                for w in res.get("warnings", [])[:6]:
+                    st.warning(w)
+                if len(res.get("warnings", [])) > 6:
+                    with st.expander(f"{len(res['warnings']) - 6} more warnings"):
+                        for w in res["warnings"][6:]:
+                            st.write("• " + w)
+                only_p = st.checkbox("Show only cartons with a problem or a note", value=t["problems"] > 0,
+                                     key="pk_only_problems")
+                df = _cartons_df(res, only_p)
+                if df.empty:
+                    st.success("Every carton is OK.")
+                else:
+                    st.dataframe(df, hide_index=True, use_container_width=True)
+                if t["invoices_problem"]:
+                    st.info(f"{t['invoices_problem']} invoice(s) have a problem carton and will NOT be queued - the robot "
+                            "ends an invoice with Preview, so a half-packed invoice must never run. Fix the packing plan "
+                            "(or add the missing size to `rpa_packing_plan/config/carton_map.json`) and upload it again.")
+                c1, c2 = st.columns(2)
+                if c1.button(f"➕ Queue {t['invoices_ok']} ready invoice(s)", type="primary", key="pk_queue_raw",
+                             use_container_width=True, disabled=busy or other_busy or t["invoices_ok"] == 0):
+                    rows = bk.tf.to_bot_rows(res, only_ok=True)
+                    out = bk.insert_jobs(rows, datetime.now().strftime("%Y%m%d_%H%M%S"), res["filename"])
+                    st.session_state["pk_queued_msg"] = (
+                        f"Queued {out['added']} invoice(s) ({out['cartons']} cartons)"
+                        + (f" - {out['invalid']} not queued (see the queue: invalid)" if out["invalid"] else ""))
+                    st.rerun()
+                c2.download_button("⬇ Bot template", bk.build_template(bk.tf.to_bot_rows(res)),
+                                   file_name=Path(res["filename"]).stem + "_bot_template.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   key="pk_dl_tpl", use_container_width=True,
+                                   help="Check or edit the cartons in Excel first, then upload it as 'Bot template'.")
+        else:
+            up = st.file_uploader("Bot template (.xlsx) with PO Number + Pkg Code columns", type=["xlsx", "xlsm"],
+                                  key="pk_tpl", disabled=busy or other_busy)
+            st.download_button("⬇ Blank template", bk.build_template(), file_name="packing_plan_template.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="pk_dl_blank")
+            if up is not None:
+                key = f"{up.name}-{up.size}"
+                if st.session_state.get("pk_tpl_key") != key:
+                    raw = up.getvalue()
+                    bk.UPLOADS.mkdir(parents=True, exist_ok=True)
+                    (bk.UPLOADS / f"{datetime.now():%Y%m%d_%H%M%S}_{Path(up.name).name}").write_bytes(raw)
+                    rows, err = bk.parse_excel(raw)
+                    st.session_state.update(pk_tpl_key=key, pk_tpl_rows=rows, pk_tpl_err=err, pk_tpl_name=Path(up.name).name,
+                                            pk_queued_msg=None)
+                if st.session_state.get("pk_tpl_err"):
+                    st.error(st.session_state["pk_tpl_err"])
+                else:
+                    rows = st.session_state.get("pk_tpl_rows", [])
+                    st.success(f"{len(rows)} row(s) read - rows with the same Invoice No. are the cartons of one invoice")
+                    st.dataframe(pd.DataFrame([{k: r.get(k, "") for k in
+                                                ("invoice", "carton", "po", "pkg", "nw", "gw", "customer", "country")}
+                                               for r in rows]), hide_index=True, use_container_width=True)
+                    if st.button(f"➕ Queue {len(rows)} row(s)", type="primary", key="pk_queue_tpl",
+                                 disabled=busy or other_busy or not rows):
+                        out = bk.insert_jobs(rows, datetime.now().strftime("%Y%m%d_%H%M%S"), st.session_state["pk_tpl_name"])
+                        st.session_state["pk_queued_msg"] = (
+                            f"Queued {out['added']} invoice(s) ({out['cartons']} cartons)"
+                            + (f" - {out['invalid']} invalid (see the queue)" if out["invalid"] else ""))
+                        st.rerun()
+            else:
+                for k in ("pk_tpl_key", "pk_tpl_rows", "pk_tpl_err"):
+                    st.session_state.pop(k, None)
+
+        if st.session_state.get("pk_queued_msg"):
+            st.success(st.session_state["pk_queued_msg"])
+
+        with st.expander("Add one carton by hand"):
+            with st.form("pk_manual", clear_on_submit=True):
+                f1, f2 = st.columns(2)
+                m_po = f1.text_input("PO number(s), comma separated")
+                m_pkg = f2.text_input("Pkg Code (TAC52) or size (40x28x20 cm)")
+                f3, f4 = st.columns(2)
+                m_nw = f3.text_input("Net weight kg (default 0.2)")
+                m_gw = f4.text_input("Gross weight kg (default 0.8)")
+                if st.form_submit_button("Add to queue", disabled=busy or other_busy):
+                    row = {"po": bk.clean_cell(m_po), "pkg": bk.clean_cell(m_pkg), "nw": bk.clean_cell(m_nw),
+                           "gw": bk.clean_cell(m_gw), "row_no": None}
+                    err = bk.validate(row["po"], row["pkg"], row["nw"], row["gw"], "")
+                    if err:
+                        st.error(err)
+                    else:
+                        out = bk.insert_jobs([row], datetime.now().strftime("%Y%m%d_%H%M%S"), "manual")
+                        (st.error if out["invalid"] else st.success)(
+                            "Duplicate - this PO is already in the queue" if out["invalid"] else "Added to the queue")
+
+        # ---------------------------------------------------------- options
+        st.subheader("2 · Options")
+        o_stop = st.checkbox("Pause when a job fails", value=settings["stop_on_fail"], disabled=busy, key="pk_o_stop")
+        o_fresh = st.checkbox("Fresh Nexus login on the next Start", value=settings["fresh_login"], disabled=busy,
+                              key="pk_o_fresh")
+        o_speed = st.checkbox("Check internet speed before Start", value=settings["speed_check"], disabled=busy,
+                              key="pk_o_speed")
+        with st.expander("More"):
+            o_head = st.checkbox("Headless browser", value=settings["headless"], disabled=busy, key="pk_o_head")
+        if not IS_WINDOWS:
+            o_head = True                       # a server has no screen
+        new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed)
+        if not busy and any(bool(settings[k]) != v for k, v in new.items()):
+            bk.save_settings(new)
+        if not new["headless"]:
+            st.caption("The robot browser opens on this PC's screen. Leave it alone while a job runs.")
+
+        # ---------------------------------------------------------- run
+        st.subheader("3 · Run")
+        counts = {k: 0 for k in ("queued", "running", "done", "failed", "stopped", "invalid")}
+        for j in bk.q("SELECT status FROM jobs"):
+            counts[j["status"]] = counts.get(j["status"], 0) + 1
+        st.warning("This robot **creates and fills Packing Plans in Infor Nexus** (it ends each invoice with Preview). "
+                   "Try one invoice first.")
+        if other_busy:
+            st.caption("Another robot is running - wait for it to finish (they share the same Nexus account).")
+        c1, c2, c3 = st.columns(3)
+        if c1.button("▶ Start", type="primary", key="pk_start", use_container_width=True,
+                     disabled=busy or other_busy or counts["queued"] == 0 or not env["credentials"]):
+            warn = ""
+            if settings.get("speed_check", True):
+                with st.spinner("Checking the internet connection (3-10 s)..."):
+                    sp = bk.speed_test()
+                if sp["state"] == "bad":
+                    st.session_state["pk_start_msg"] = ("error", f"Internet is too slow or offline ({sp['message']}). Fix the "
+                                                         "connection, or untick 'Check internet speed before Start'.")
+                    st.rerun()
+                warn = sp["message"] if sp["state"] == "warn" else ""
+            bk.runner.start()
+            st.session_state["pk_start_msg"] = ("warning", f"Slow connection ({warn}) - the robot may time out.") if warn else None
+            st.rerun()
+        if c2.button("⏸ Pause after job", key="pk_pause", use_container_width=True, disabled=not busy):
+            bk.runner.pause()
+            st.rerun()
+        if c3.button("■ Stop now", key="pk_stop", use_container_width=True, disabled=not busy):
+            bk.runner.stop()
+            time.sleep(1)
+            st.rerun()
+        msg = st.session_state.get("pk_start_msg")
+        if msg:
+            (st.error if msg[0] == "error" else st.warning)(msg[1])
+
+        with st.expander("Health check"):
+            hc1, hc2 = st.columns(2)
+            if hc1.button("Run health check", key="pk_health_btn", use_container_width=True):
+                st.session_state["pk_health"] = bk.health()
+            if hc2.button("Test internet speed", key="pk_speed_btn", use_container_width=True):
+                with st.spinner("Testing..."):
+                    bk.speed_test()
+                st.session_state["pk_health"] = bk.health()
+            if st.session_state.get("pk_health"):
+                _show_health(st.session_state["pk_health"])
+            else:
+                st.caption("Checks packages, browser, login, carton sizes, Nexus connection and AI.")
+
+    # ================================================================ right: progress, queue, details
+    with right:
+        st.subheader("Progress")
+        with bk.runner.lock:
+            prog = dict(bk.runner.progress)
+            cur = bk.runner.cur_id
+        if busy:
+            label = prog.get("label") or "Starting..."
+            extra = f" · {prog['carton']}" if prog.get("carton") else ""
+            st.progress(min(max(prog.get("pct", 0), 0), 100) / 100,
+                        text=f"Job #{cur}: {label}{extra}" if cur else "Waiting for the next job...")
+            if prog.get("sub"):
+                st.caption(prog["sub"])
+            st.info({"running": "🟢 Packing robot is running…", "pausing": "⏸ Pausing after this job…",
+                     "stopping": "■ Stopping…", "ready": "🟢 Starting the next job…"}.get(state, state))
+        else:
+            n_done, n_fail = counts["done"], counts["failed"] + counts["stopped"]
+            if n_done or n_fail or counts["queued"]:
+                st.caption(f"Idle · {counts['queued']} queued · {n_done} done · {n_fail} failed or stopped")
+            else:
+                st.caption("Nothing in the queue yet - upload a packing plan on the left.")
+
+        if cur:
+            with st.expander(f"Live log - job #{cur}", expanded=True):
+                st.code("\n".join(_read_log(bk, cur).splitlines()[-40:]) or "(no log yet)", language="text")
+
+        st.subheader("Queue")
+        jobs = [bk.job_view(j) for j in bk.q("SELECT * FROM jobs ORDER BY id DESC LIMIT 300")]
+        k = st.columns(6)
+        for col, name in zip(k, ("queued", "running", "done", "failed", "stopped", "invalid")):
+            col.metric(name, counts.get(name, 0))
+        if jobs:
+            st.dataframe(_jobs_df(bk, jobs), hide_index=True, use_container_width=True)
+            b1, b2, b3, b4 = st.columns(4)
+            if b1.button("↻ Retry failed", key="pk_retry_all", use_container_width=True,
+                         disabled=busy or not (counts["failed"] or counts["stopped"])):
+                bk.x("UPDATE jobs SET status='queued', message='', finished=NULL WHERE status IN ('failed','stopped')")
+                st.rerun()
+            for col, (which, label) in zip((b2, b3, b4), (("finished", "Clear done"), ("problems", "Clear problems"),
+                                                          ("queued", "Clear queued"))):
+                if col.button(label, key=f"pk_clear_{which}", use_container_width=True, disabled=busy):
+                    sets = {"finished": ("done",), "problems": ("failed", "stopped", "invalid"), "queued": ("queued",)}[which]
+                    ids = [r["id"] for r in bk.q(f"SELECT id FROM jobs WHERE status IN ({','.join('?' * len(sets))})", sets)]
+                    for i in ids:
+                        bk.x("DELETE FROM jobs WHERE id=?", (i,))
+                        (bk.JOB_LOGS / f"job_{i}.log").unlink(missing_ok=True)
+                    st.rerun()
+
+            # ------------------------------------------------------ one job in detail
+            st.subheader("Job details")
+            by_id = {j["id"]: j for j in jobs}
+            pick = st.selectbox("Job", list(by_id), key="pk_pick", format_func=lambda i: (
+                f"#{i} · {by_id[i].get('invoice') or by_id[i]['po'][:20]} · {STATUS_ICON.get(by_id[i]['status'], by_id[i]['status'])}"))
+            j = by_id.get(pick)
+            if j:
+                if j.get("message"):
+                    (st.error if j["status"] in ("failed", "invalid") else st.info)(j["message"])
+                t_log, t_cart, t_shot, t_time = st.tabs(["Log", "Cartons", "Screenshot", "Timing"])
+                with t_log:
+                    lg = _read_log(bk, j["id"])
+                    st.code("\n".join(lg.splitlines()[-120:]) or "(no log)", language="text")
+                    if lg:
+                        st.download_button("⬇ Full log", lg, file_name=f"job_{j['id']}.log", key=f"pk_dllog_{j['id']}")
+                with t_cart:
+                    if j["cartons"]:
+                        st.dataframe(pd.DataFrame([{"carton": c.get("no"), "POs": len(c.get("pos", [])),
+                                                    "pkg": c.get("pkg"), "NW": c.get("nw"), "GW": c.get("gw"),
+                                                    "qty": c.get("qty")} for c in j["cartons"]]),
+                                     hide_index=True, use_container_width=True)
+                    else:
+                        st.caption("No carton data.")
+                with t_shot:
+                    sp = _shot_path(bk, j["id"])
+                    if sp:
+                        st.image(str(sp))
+                    else:
+                        st.caption("No screenshot for this job.")
+                with t_time:
+                    if j["timings"]:
+                        st.dataframe(pd.DataFrame([{"phase": lbl, "seconds": j["timings"].get(k_)}
+                                                   for k_, lbl in bk.PHASES if k_ in j["timings"]]),
+                                     hide_index=True, use_container_width=True)
+                    else:
+                        st.caption("No timing yet.")
+
+                a1, a2, a3, a4 = st.columns(4)
+                if a1.button("↻ Re-run", key="pk_rerun", use_container_width=True,
+                             disabled=j["status"] not in ("failed", "stopped", "done") or j["status"] == "running"):
+                    bk.x("UPDATE jobs SET status='queued', message='', finished=NULL WHERE id=?", (j["id"],))
+                    st.rerun()
+                if a2.button("🗑 Delete", key="pk_del", use_container_width=True, disabled=j["status"] == "running"):
+                    bk.x("DELETE FROM jobs WHERE id=?", (j["id"],))
+                    (bk.JOB_LOGS / f"job_{j['id']}.log").unlink(missing_ok=True)
+                    st.rerun()
+                if a3.button("⏭ Skip invoice", key="pk_skip", use_container_width=True,
+                             disabled=not j.get("invoice") or j["status"] == "running",
+                             help="Remove every not-yet-successful job of this invoice."):
+                    ids = [r["id"] for r in bk.q(
+                        "SELECT id FROM jobs WHERE invoice=? AND status IN ('queued','invalid','failed','stopped')",
+                        (j["invoice"],))]
+                    for i in ids:
+                        bk.x("DELETE FROM jobs WHERE id=?", (i,))
+                        (bk.JOB_LOGS / f"job_{i}.log").unlink(missing_ok=True)
+                    st.rerun()
+                ai_ready, ai_why = bk.ai.status()
+                if a4.button("🤖 Explain (AI)", key="pk_ai", use_container_width=True,
+                             disabled=j["status"] not in ("failed", "stopped") or not ai_ready,
+                             help="" if ai_ready else ai_why):
+                    cache = st.session_state.setdefault("pk_ai_cache", {})
+                    ck = (j["id"], j.get("finished"))
+                    if ck not in cache:
+                        with st.spinner("Asking AI..."):
+                            try:
+                                cache[ck] = bk.ai.explain_failure(_read_log(bk, j["id"]) or (j.get("message") or ""),
+                                                                  _shot_path(bk, j["id"]), os.getenv("AI_LANG", "en"))
+                            except Exception as e:  # noqa: BLE001
+                                cache[ck] = f"AI request failed: {e}"
+                    st.session_state["pk_ai_show"] = ck
+                ck = st.session_state.get("pk_ai_show")
+                if ck and ck[0] == j["id"] and ck in st.session_state.get("pk_ai_cache", {}):
+                    st.info(st.session_state["pk_ai_cache"][ck])
+
+            with st.expander("Timing by PO count (average / max seconds)"):
+                ts = bk.timing_summary()
+                for g in ts.values():
+                    st.markdown(f"**{g['label']}** · {g['jobs']} job(s)")
+                    if g["phases"]:
+                        st.dataframe(pd.DataFrame([{"phase": lbl, "n": g["phases"][k_]["n"], "avg s": g["phases"][k_]["avg"],
+                                                    "max s": g["phases"][k_]["max"]}
+                                                   for k_, lbl in bk.PHASES if k_ in g["phases"]]),
+                                     hide_index=True, use_container_width=True)
+        else:
+            st.caption("The queue is empty.")
+
+    if busy:                                       # auto-refresh while the robot is running
+        time.sleep(1.5)
+        st.rerun()

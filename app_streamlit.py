@@ -14,6 +14,8 @@ For the Orders process (reopen + HAWB + approve + sign) also: orders_step.py, in
 and NEXUS_USER_2 / NEXUS_PASS_2 in .env.
 For the AWB Date Editor (DHL / FedEx label date) also: awb_date_editor.py and `pip install pypdf`.
 For the Invoice Page-1 Editor (delete word + change manufacturer address) also: pdf_page1_editor.py and `pip install pymupdf`.
+For the Packing Plan process (raw packing plan -> cartons -> Nexus Packing Plan) also: packing_plan_page.py and the folder
+rpa_packing_plan/ (from rpa_packing_plan.zip) next to this file. It uses NEXUS_USERNAME / NEXUS_PASSWORD, or falls back to NEXUS_USER / NEXUS_PASS.
 """
 import hashlib
 import json
@@ -49,7 +51,8 @@ st.set_page_config(page_title="Nexus Invoice PDF Robot", page_icon="🧾", layou
 # On Streamlit Cloud the credentials come from Secrets instead of a .env file
 try:
     for _k in ("NEXUS_USER", "NEXUS_PASS", "NEXUS_URL", "NEXUS_ACCESS_CODE",
-               "NEXUS_USER_2", "NEXUS_PASS_2", "NEXUS_ACCESS_CODE_2"):
+               "NEXUS_USER_2", "NEXUS_PASS_2", "NEXUS_ACCESS_CODE_2",
+               "NEXUS_USERNAME", "NEXUS_PASSWORD", "GEMINI_API_KEY", "AI_MODEL", "AI_LANG"):   # last 5: Packing Plan robot
         if _k in st.secrets:
             os.environ[_k] = str(st.secrets[_k])
 except Exception:
@@ -81,6 +84,15 @@ def read_dates(xlsx_path):
 def is_running():
     p = st.session_state.get("proc")
     return p is not None and p.poll() is None
+
+
+def pk_is_running():
+    """The Packing Plan robot (runs in a background thread inside packing_plan_page's backend)."""
+    try:
+        from packing_plan_page import is_busy
+        return is_busy()
+    except Exception:
+        return False
 
 
 def start_robot(invoices, opts):
@@ -203,7 +215,7 @@ def start_dispatch(xlsx_path, invoices, opts):
 
 def dispatch_page():
     busy = d_is_running()
-    other_busy = is_running() or o_is_running()   # the PDF robot / the Orders robot
+    other_busy = is_running() or o_is_running() or pk_is_running()   # the PDF / Orders / Packing Plan robots
     left, right = st.columns([1, 1.4], gap="large")
 
     # ---------- left: upload + options
@@ -462,7 +474,7 @@ def start_orders(list_path, mode_key, opts):
 
 def orders_page():
     busy = o_is_running()
-    other_busy = is_running() or d_is_running()   # the other robots (same Nexus session)
+    other_busy = is_running() or d_is_running() or pk_is_running()   # the other robots (same Nexus session)
     left, right = st.columns([1, 1.4], gap="large")
 
     # ---------- left: list + options
@@ -649,7 +661,8 @@ MODE_PDF, MODE_DISPATCH = "🧾 Invoice PDF", "🚚 Dispatch (validate + approve
 MODE_ORDERS = "📦 Orders (reopen + HAWB + approve)"
 MODE_EDIT = "✂️ Invoice Page-1 Editor"
 MODE_AWB = "📅 AWB Date Editor"
-mode = st.radio("Process", [MODE_PDF, MODE_DISPATCH, MODE_ORDERS, MODE_EDIT, MODE_AWB], horizontal=True, label_visibility="collapsed")
+MODE_PACK = "📋 Packing Plan"
+mode = st.radio("Process", [MODE_PDF, MODE_DISPATCH, MODE_ORDERS, MODE_PACK, MODE_EDIT, MODE_AWB], horizontal=True, label_visibility="collapsed")
 if mode == MODE_EDIT:                          # no Nexus login needed - pure PDF editing
     from pdf_page1_editor import render_invoice_editor
     render_invoice_editor()
@@ -657,6 +670,10 @@ if mode == MODE_EDIT:                          # no Nexus login needed - pure PD
 if mode == MODE_AWB:                           # DHL / FedEx AWB date change - pure PDF editing, no Nexus login
     from awb_date_editor import render_awb_editor
     render_awb_editor()
+    st.stop()
+if mode == MODE_PACK:                          # raw packing plan -> cartons -> Nexus Packing Plan (own login check inside)
+    from packing_plan_page import render_packing_plan
+    render_packing_plan(other_busy=is_running() or d_is_running() or o_is_running())
     st.stop()
 if mode == MODE_DISPATCH:
     st.title("🚚 Nexus Dispatch Robot")
@@ -686,8 +703,8 @@ if mode == MODE_DISPATCH:
 if mode == MODE_ORDERS:
     orders_page()
     st.stop()
-if d_is_running() or o_is_running():
-    st.warning("🚚 The Dispatch / Orders robot is running - Start is disabled here until it finishes "
+if d_is_running() or o_is_running() or pk_is_running():
+    st.warning("🚚 The Dispatch / Orders / Packing Plan robot is running - Start is disabled here until it finishes "
                "(the robots share the same Nexus session).")
 
 left, right = st.columns([1, 1.4], gap="large")
@@ -766,7 +783,7 @@ with left:
         st.warning("While it runs the robot browser takes over the screen. "
                    "**Don't touch the mouse or keyboard** until it finishes.")
     c1, c2 = st.columns(2)
-    if c1.button("▶ Start", type="primary", disabled=is_running() or d_is_running() or o_is_running() or not chosen, use_container_width=True):
+    if c1.button("▶ Start", type="primary", disabled=is_running() or d_is_running() or o_is_running() or pk_is_running() or not chosen, use_container_width=True):
         start_robot(chosen, opts)
         st.rerun()
     if c2.button("■ Stop", disabled=not is_running(), use_container_width=True):
