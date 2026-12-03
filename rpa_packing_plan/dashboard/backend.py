@@ -69,7 +69,7 @@ LOOP_MODE = os.getenv("DASH_LOOP", "1") != "0" and not RPA_CMD_OVERRIDE
 WORKER_OVERRIDE = os.getenv("DASH_WORKER_CMD", "")  # testing hook: replaces "python rpa_worker.py"
 
 # On a server without a display set DASH_DEFAULT_HEADLESS=1 (a visible Chromium cannot start there).
-DEFAULT_SETTINGS = {"headless": os.getenv("DASH_DEFAULT_HEADLESS", "0").strip().lower() in {"1", "true", "yes", "y"}, "stop_on_fail": False, "fresh_login": False, "speed_check": True}
+DEFAULT_SETTINGS = {"headless": os.getenv("DASH_DEFAULT_HEADLESS", "0").strip().lower() in {"1", "true", "yes", "y"}, "stop_on_fail": False, "fresh_login": False, "speed_check": True, "rerun_failed": True}
 TOTAL_STEPS = 5 if LOOP_MODE else 4  # Login, Find order/Navigate, Order selection, Item Packing (+ Preview in loop mode)
 
 # --------------------------------------------------------------------------- bot dependencies
@@ -446,6 +446,8 @@ class Runner:
         self.progress = {"step": 0, "label": "", "sub": "", "pct": 0}
         self.fresh_pending = False
         self.batch_started: str | None = None
+        self.batch_failed: list[int] = []   # jobs that failed in this batch (rerun once after the queue is finished)
+        self.batch_retried: set[int] = set()
         self.worker: subprocess.Popen | None = None   # loop mode: the persistent bot process
         self.worker_key = None
         threading.Thread(target=self._loop, daemon=True).start()
@@ -458,6 +460,7 @@ class Runner:
                 self.running = True
                 self.fresh_pending = bool(load_settings()["fresh_login"])
                 self.batch_started = now()
+                self.batch_failed, self.batch_retried = [], set()
 
     def pause(self):
         with self.lock:
@@ -507,11 +510,23 @@ class Runner:
                 continue
             rows = q("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1")
             if not rows:
+                # queue finished: every job that FAILED in this loop gets exactly one more run, now (not right after the failure)
+                again = []
+                if load_settings().get("rerun_failed", True) and not self.stopping:
+                    again = [i for i in self.batch_failed if i not in self.batch_retried
+                             and q("SELECT 1 FROM jobs WHERE id=? AND status='failed'", (i,))]
+                if again:
+                    self.batch_retried.update(again)
+                    for i in again:
+                        x("UPDATE jobs SET status='queued', message='', finished=NULL WHERE id=?", (i,))
+                    continue
                 with self.lock:
                     self.running = False
                 continue
             try:
                 self._run(rows[0])
+                if q("SELECT 1 FROM jobs WHERE id=? AND status='failed'", (rows[0]["id"],)) and rows[0]["id"] not in self.batch_failed:
+                    self.batch_failed.append(rows[0]["id"])
             except Exception as e:  # noqa: BLE001 - never let the worker thread die
                 x("UPDATE jobs SET status='failed', message=?, finished=? WHERE id=?",
                   (f"Dashboard error: {e}", now(), rows[0]["id"]))
