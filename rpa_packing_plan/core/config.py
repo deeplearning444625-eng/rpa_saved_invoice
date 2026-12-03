@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 # When this folder sits inside the Streamlit app's folder, the shared .env one level up supplies the Nexus login
-# (NEXUS_USER / NEXUS_PASS are accepted below). It never overrides real environment variables (Streamlit secrets);
+# (NEXUS_USER_3 / NEXUS_PASS_3 are used below). It never overrides real environment variables (Streamlit secrets);
 # a .env in THIS folder still wins over everything, as before.
 load_dotenv(ROOT.parent / ".env", override=False)
 load_dotenv(ROOT / ".env", override=True)
@@ -49,9 +49,9 @@ class Settings:
     def load(cls) -> "Settings":
         s = cls(
             url=os.getenv("NEXUS_URL", "https://network.infornexus.com/en/trade/PackingManifest.jsp"),
-            username=_get("NEXUS_USERNAME", "NEXUS_USER", "RPA_USERNAME"),
-            password=_get("NEXUS_PASSWORD", "NEXUS_PASS", "RPA_PASSWORD"),
-            access_code=_get("NEXUS_ACCESS_CODE"),
+            username=_get("NEXUS_USER_3", "NEXUS_USERNAME", "RPA_USERNAME"),   # account 3 of the Streamlit app
+            password=_get("NEXUS_PASS_3", "NEXUS_PASSWORD", "RPA_PASSWORD"),
+            access_code=_get("NEXUS_ACCESS_CODE_3", "NEXUS_ACCESS_CODE"),
             po_number=_get("PO_NUMBER"),
             plan_number=_get("PLAN_NUMBER"),
             pkg_code=_get("PKG_CODE"),
@@ -67,5 +67,5 @@ class Settings:
         for d in (s.session_file.parent, s.logs_dir, s.shots_dir):
             d.mkdir(parents=True, exist_ok=True)
         if not s.username or not s.password:
-            raise SystemExit(f"Missing NEXUS_USERNAME / NEXUS_PASSWORD. Expected a .env file at: {ROOT / '.env'}")
+            raise SystemExit(f"Missing NEXUS_USER_3 / NEXUS_PASS_3 (or NEXUS_USERNAME / NEXUS_PASSWORD). Expected a .env file at: {ROOT / '.env'}")
         return s
