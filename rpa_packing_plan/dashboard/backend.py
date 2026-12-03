@@ -739,7 +739,7 @@ def env_status() -> dict:
     sess = ROOT / ".session" / "state.json"
     return {
         "env_file": env.exists() or (ROOT.parent / ".env").exists(),
-        "credentials": has("NEXUS_USERNAME", "NEXUS_USER", "RPA_USERNAME") and has("NEXUS_PASSWORD", "NEXUS_PASS", "RPA_PASSWORD"),
+        "credentials": has("NEXUS_USER_3", "NEXUS_USERNAME", "RPA_USERNAME") and has("NEXUS_PASS_3", "NEXUS_PASSWORD", "RPA_PASSWORD"),
         "session_age_min": round((time.time() - sess.stat().st_mtime) / 60) if sess.exists() else None,
         "main_py": (ROOT / "rpa_worker.py").exists() if LOOP_MODE else ((ROOT / "main.py").exists() or bool(RPA_CMD_OVERRIDE)),
     }
@@ -876,7 +876,7 @@ def health() -> dict:
         "" if chrome else "Run: py -m playwright install chromium")
     env = env_status()
     add("env", "Nexus login (.env / secrets)", "ok" if env["credentials"] else "bad", "username + password set" if env["credentials"] else
-        (".env missing" if not env["env_file"] else "username / password missing"), "" if env["credentials"] else "Fill NEXUS_USERNAME / NEXUS_PASSWORD (or NEXUS_USER / NEXUS_PASS) in .env")
+        (".env missing" if not env["env_file"] else "username / password missing"), "" if env["credentials"] else "Fill NEXUS_USER_3 / NEXUS_PASS_3 in .env (or Streamlit Secrets)")
     add("files", "Bot files", "ok" if env["main_py"] else "bad", "rpa_worker.py" if LOOP_MODE else "main.py",
         "" if env["main_py"] else "The bot script is not in the project folder")
     cmap, cerr = tf.load_carton_map()
