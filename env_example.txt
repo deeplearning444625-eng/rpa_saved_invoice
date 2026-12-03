@@ -1,0 +1,36 @@
+# Copy to .env and fill in. Never commit .env
+NEXUS_URL=https://network.infornexus.com/en/trade/PackingManifest.jsp
+# Packing Plan robot = account 3 (NEXUS_USERNAME / NEXUS_PASSWORD still work for the standalone dashboard)
+NEXUS_USER_3=your_username
+NEXUS_PASS_3=your_password
+NEXUS_ACCESS_CODE_3=
+# One PO, or several separated by commas
+PO_NUMBER=4502361398
+# Optional: open this Plan/Shipment instead of the first New one
+PLAN_NUMBER=
+HEADLESS=false
+TIMEOUT_SECONDS=30
+RETRIES=2
+
+# AI Powered Automation (optional) - explains failed jobs and reads packing plans with other layouts
+# Free key: https://aistudio.google.com/apikey (or just run: py setup_ai.py)
+GEMINI_API_KEY=
+AI_MODEL=gemini-3.5-flash
+# en or km (Khmer)
+AI_LANG=en
+# 0 = never send the error screenshot, only the log text
+AI_SEND_SCREENSHOT=1
+
+# PO search rounds: PO_BATCH per search up to PO_LARGE_AFTER of an invoice, then PO_BATCH_LARGE per search
+PO_BATCH=4
+PO_LARGE_AFTER=100
+PO_BATCH_LARGE=2
+
+# Internet check before Start (dashboard Run options): warn below this, block below a quarter of it
+SPEED_MIN_MBPS=2
+SPEED_MAX_PING_MS=400
+
+# Server (VPS) - see deploy/DEPLOY.md. systemd sets DASH_HOST / DASH_DEFAULT_HEADLESS for you; set HEADLESS=true above.
+
+# Attempts per invoice (default 1: a retry restarts the invoice from carton 1 and can duplicate the Packing Plan)
+PACKING_ATTEMPTS=1
