@@ -1,0 +1,123 @@
+"""RPA Create Packing Plan - entry point.  Run:  python main.py [--headless]"""
+import argparse
+import json
+import sys
+import time
+from datetime import datetime
+
+from rich.markup import escape
+from core.browser import open_page
+from core.config import Settings
+from core.logger import get_logger
+from steps.login import LoginStep
+from steps.navigate import NavigateToPackingPlanStep
+from steps.order_search import OrderSelectionStep, NextNextStep
+from steps.find_order import FindOrderStep
+from steps.item_packing import ItemPackingStep
+from steps.invoice_packing import InvoicePackingStep
+
+# Errors that retrying can never fix - stop immediately.
+FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO number", "No Pkg Code", "not found in the dropdown", "No order found", "not found in the Item Packing grid", "Carton file", "No orders found", "Login failed", "has been closed", "closed")
+
+# Add future steps here, in order.
+# Flows: pick with --flow. "orders" is the default.
+FLOWS = {
+    "orders": [LoginStep, FindOrderStep, NextNextStep, ItemPackingStep],
+    "print-scan-ship": [LoginStep, NavigateToPackingPlanStep, OrderSelectionStep],  # skipped by default
+    # one run = one invoice: Login > Applications > Print-Scan-Ship > Create Packing Plan > Order selection (all POs)
+    # > for every carton: Item Packing ... UPDATE > Order Selection > Next > Next ... > Preview
+    "invoice": [LoginStep, NavigateToPackingPlanStep, OrderSelectionStep, InvoicePackingStep],
+}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--headless", action="store_true", help="run without a visible browser")
+    ap.add_argument("--po", help="PO number(s), comma separated (overrides PO_NUMBER in .env)")
+    ap.add_argument("--flow", choices=list(FLOWS), default=None, help="which step sequence to run (default: invoice with --cartons-file, else orders)")
+    ap.add_argument("--cartons-file", help="invoice flow: JSON file with the cartons of ONE invoice [{no,pos,pkg,nw,gw,qty}]")
+    ap.add_argument("--pkg", help="Pkg Code (TAC52) or box size (40x28x20 cm); overrides PKG_CODE in .env")
+    ap.add_argument("--nw", help="Net weight (default 0.2); Net Net Weight is always the same value")
+    ap.add_argument("--gw", help="Gross weight (default 0.8)")
+    ap.add_argument("--plan", help="Plan/Shipment number to open (default: first plan with status New)")
+    ap.add_argument("--only-pos", help="comma separated POs: tick only these rows on the Item Packing page (one carton of a multi-carton invoice)")
+    ap.add_argument("--fresh", action="store_true", help="ignore saved session")
+    args = ap.parse_args()
+
+    cfg = Settings.load()
+    if args.headless:
+        object.__setattr__(cfg, "headless", True)
+    if args.po:
+        object.__setattr__(cfg, "po_number", args.po)
+    if args.pkg:
+        object.__setattr__(cfg, "pkg_code", args.pkg)
+    if args.nw:
+        object.__setattr__(cfg, "net_weight", args.nw)
+    if args.gw:
+        object.__setattr__(cfg, "gross_weight", args.gw)
+    if args.plan:
+        object.__setattr__(cfg, "plan_number", args.plan)
+    if args.only_pos:
+        object.__setattr__(cfg, "only_pos", args.only_pos)
+    flow = args.flow or ("invoice" if args.cartons_file else "orders")
+    if flow == "invoice":
+        if not args.cartons_file:
+            print("The invoice flow needs --cartons-file")
+            return 2
+        try:
+            cartons = json.loads(open(args.cartons_file, encoding="utf-8").read())
+            all_pos = list(dict.fromkeys(p for c in cartons for p in c["pos"]))
+        except Exception as e:
+            print(f"Carton file could not be read: {e}")
+            return 2
+        object.__setattr__(cfg, "cartons_file", args.cartons_file)
+        object.__setattr__(cfg, "po_number", ",".join(all_pos))  # every PO of the invoice goes into the Order(s) box
+    if args.fresh and cfg.session_file.exists():
+        cfg.session_file.unlink()
+
+    log = get_logger(cfg.logs_dir)
+    if not cfg.po_number:
+        if sys.stdin.isatty():
+            entered = input("Enter PO number (e.g. 4502361398): ").strip()
+            object.__setattr__(cfg, "po_number", entered)
+        if not cfg.po_number:
+            log.error("No PO number. Add PO_NUMBER=... to .env, or run: py main.py --po 4502361398")
+            return 2
+    if flow == "orders" and not cfg.pkg_code:
+        if sys.stdin.isatty():
+            entered = input("Enter Pkg Code (e.g. TAC52, or box size like 40x28x20 cm): ").strip()
+            object.__setattr__(cfg, "pkg_code", entered)
+        if not cfg.pkg_code:
+            log.error("No Pkg Code. Add PKG_CODE=TAC52 to .env, or run: py main.py --pkg TAC52")
+            return 2
+    log.info(f"Loaded user: {cfg.username[:2]}***{cfg.username[-2:]} (password length {len(cfg.password)})")
+    log.info("[bold cyan]RPA Create Packing Plan[/bold cyan] started")
+
+    for attempt in range(1, cfg.retries + 2):
+        try:
+            with open_page(cfg) as page:
+                try:
+                    for step_cls in FLOWS[flow]:
+                        step = step_cls(page, cfg, log)
+                        log.info(f"[bold]>> {step.name}[/bold]")
+                        page = step.run() or page  # a step may switch to a new tab
+                except Exception:
+                    try:  # never let a failed screenshot hide the real error
+                        shot = cfg.shots_dir / f"error_{datetime.now():%Y%m%d_%H%M%S}.png"
+                        page.screenshot(path=str(shot), full_page=True)
+                        log.error(f"Screenshot saved: {shot}")
+                    except Exception:
+                        log.error("Could not take a screenshot (the browser window was closed?)")
+                    raise
+            log.info("[bold green]All steps completed[/bold green]")
+            return 0
+        except Exception as e:
+            log.error(f"Attempt {attempt} failed: {escape(str(e))}")
+            if attempt > cfg.retries or any(m in str(e) for m in FATAL):
+                return 1
+            time.sleep(2 * attempt)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
