@@ -1,3 +1,4 @@
+import logging
 from contextlib import contextmanager
 from playwright.sync_api import sync_playwright
 from .config import Settings
@@ -19,6 +20,16 @@ def open_page(cfg: Settings):
             ctx_args["storage_state"] = str(cfg.session_file)
         context = browser.new_context(**ctx_args)
         context.set_default_timeout(cfg.timeout_ms)
+
+        def _on_dialog(d):
+            # Playwright DISMISSES every JS dialog by default. A 'leave this page?' / confirm box that is dismissed
+            # silently blocks the navigation (e.g. the left-menu 'Order Selection' link doing nothing). Accept + log it.
+            try:
+                logging.getLogger("rpa").warning(f"Browser dialog ({d.type}): {d.message[:200]!r} - accepted")
+                d.accept()
+            except Exception:
+                pass
+        context.on("dialog", _on_dialog)
         page = context.new_page()
         try:
             yield page
