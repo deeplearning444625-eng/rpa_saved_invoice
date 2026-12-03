@@ -1,0 +1,87 @@
+{
+  "_about": "Carton size (L x W x H, cm) -> Nexus Pkg Code. Add new cartons to the list; keys are matched ignoring case, spaces, 'cm' and X/x/*.",
+  "_status": "PARTIAL - only the 9 cartons seen so far. Add the rest before production.",
+  "cartons": [
+    {
+      "tac": "TAC109",
+      "ctn": "CTN103",
+      "size_cm": "80x28x40",
+      "l_cm": 80,
+      "w_cm": 28,
+      "h_cm": 40,
+      "nexus_label": "TAC109 - CTN103 - 0.8 x 0.28 x 0.4 Meters"
+    },
+    {
+      "tac": "TAC51",
+      "ctn": "CTN45",
+      "size_cm": "80x28x20",
+      "l_cm": 80,
+      "w_cm": 28,
+      "h_cm": 20,
+      "nexus_label": "TAC51 - CTN45 - 0.8 x 0.28 x 0.2 Meters"
+    },
+    {
+      "tac": "TAC50",
+      "ctn": "CTN44",
+      "size_cm": "80x28x25",
+      "l_cm": 80,
+      "w_cm": 28,
+      "h_cm": 25,
+      "nexus_label": "TAC50 - CTN44 - 0.8 x 0.28 x 0.25 Meters"
+    },
+    {
+      "tac": "TAC49",
+      "ctn": "CTN43",
+      "size_cm": "80x28x30",
+      "l_cm": 80,
+      "w_cm": 28,
+      "h_cm": 30,
+      "nexus_label": "TAC49 - CTN43 - 0.8 x 0.28 x 0.3 Meters"
+    },
+    {
+      "tac": "TAC48",
+      "ctn": "CTN42",
+      "size_cm": "80x28x35",
+      "l_cm": 80,
+      "w_cm": 28,
+      "h_cm": 35,
+      "nexus_label": "TAC48 - CTN42 - 0.8 x 0.28 x 0.35 Meters"
+    },
+    {
+      "tac": "TAC55",
+      "ctn": "CTN49",
+      "size_cm": "70x37.5x20",
+      "l_cm": 70,
+      "w_cm": 37.5,
+      "h_cm": 20,
+      "nexus_label": "TAC55 - CTN49 - 0.7 x 0.375 x 0.2 Meters"
+    },
+    {
+      "tac": "TAC54",
+      "ctn": "CTN48",
+      "size_cm": "70x37.5x25",
+      "l_cm": 70,
+      "w_cm": 37.5,
+      "h_cm": 25,
+      "nexus_label": "TAC54 - CTN48 - 0.7 x 0.375 x 0.25 Meters"
+    },
+    {
+      "tac": "TAC52",
+      "ctn": "CTN46",
+      "size_cm": "40x28x20",
+      "l_cm": 40,
+      "w_cm": 28,
+      "h_cm": 20,
+      "nexus_label": "TAC52 - CTN46 - 0.4 x 0.28 x 0.2 Meters"
+    },
+    {
+      "tac": "TAC106",
+      "ctn": "CTN100",
+      "size_cm": "40x28x25",
+      "l_cm": 40,
+      "w_cm": 28,
+      "h_cm": 25,
+      "nexus_label": "TAC106 - CTN100 - 0.4 x 0.28 x 0.25 Meters"
+    }
+  ]
+}
