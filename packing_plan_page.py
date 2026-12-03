@@ -299,14 +299,16 @@ def render_packing_plan(other_busy: bool = False):
         o_stop = st.checkbox("Pause when a job fails", value=settings["stop_on_fail"], disabled=busy, key="pk_o_stop")
         o_fresh = st.checkbox("Fresh Nexus login on the next Start", value=settings["fresh_login"], disabled=busy,
                               key="pk_o_fresh")
+        o_rerun = st.checkbox("Rerun failed jobs once after the whole queue has finished", value=settings.get("rerun_failed", True),
+                              disabled=busy, key="pk_o_rerun")
         o_speed = st.checkbox("Check internet speed before Start", value=settings["speed_check"], disabled=busy,
                               key="pk_o_speed")
         with st.expander("More"):
             o_head = st.checkbox("Headless browser", value=settings["headless"], disabled=busy, key="pk_o_head")
         if not IS_WINDOWS:
             o_head = True                       # a server has no screen
-        new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed)
-        if not busy and any(bool(settings[k]) != v for k, v in new.items()):
+        new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed, rerun_failed=o_rerun)
+        if not busy and any(bool(settings.get(k)) != v for k, v in new.items()):
             bk.save_settings(new)
         if not new["headless"]:
             st.caption("The robot browser opens on this PC's screen. Leave it alone while a job runs.")
