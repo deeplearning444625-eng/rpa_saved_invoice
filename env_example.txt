@@ -34,3 +34,6 @@ SPEED_MAX_PING_MS=400
 
 # Attempts per invoice (default 1: a retry restarts the invoice from carton 1 and can duplicate the Packing Plan)
 PACKING_ATTEMPTS=1
+
+# Seconds to wait for the Order Selection page after the left-menu click (slow Nexus). Default 90.
+PACKING_PAGE_WAIT_S=90
