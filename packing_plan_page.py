@@ -399,7 +399,29 @@ def render_packing_plan(other_busy: bool = False):
         for col, name in zip(k, ("queued", "running", "done", "failed", "stopped", "invalid")):
             col.metric(name, counts.get(name, 0))
         if jobs:
-            st.dataframe(_jobs_df(bk, jobs), hide_index=True, use_container_width=True)
+            # Tick the box at the left of a row (several rows allowed) to pick invoices, then "Remove selected".
+            sel_ids: list[int] = []
+            try:
+                ev = st.dataframe(_jobs_df(bk, jobs), hide_index=True, use_container_width=True,
+                                  on_select="rerun", selection_mode="multi-row", key="pk_tbl")
+                sel_ids = [jobs[i]["id"] for i in ev.selection.rows if i < len(jobs)]
+            except TypeError:   # old Streamlit without row selection: pick from a list instead
+                st.dataframe(_jobs_df(bk, jobs), hide_index=True, use_container_width=True)
+                opts = [j["id"] for j in jobs if j["status"] in ("queued", "invalid", "failed", "stopped")]
+                sel_ids = st.multiselect("Select invoices to remove", opts, key="pk_sel_old", format_func=lambda i: (
+                    f"#{i} · " + next((j.get("invoice") or j["po"][:20]) for j in jobs if j["id"] == i)))
+            status_of = {j["id"]: j["status"] for j in jobs}
+            sel_ok = [i for i in sel_ids if status_of.get(i) in ("queued", "invalid", "failed", "stopped")]
+            if sel_ids and len(sel_ok) < len(sel_ids):
+                st.caption(f"{len(sel_ids) - len(sel_ok)} selected row(s) are running or done and will be kept.")
+            elif not sel_ids:
+                st.caption("Tick the box at the left of a row to select invoices you do not want to run, then remove them.")
+            if st.button(f"🗑 Remove selected ({len(sel_ok)})", key="pk_rm_sel", use_container_width=True,
+                         disabled=not sel_ok):
+                for i in sel_ok:
+                    bk.x("DELETE FROM jobs WHERE id=?", (i,))
+                    (bk.JOB_LOGS / f"job_{i}.log").unlink(missing_ok=True)
+                st.rerun()
             b1, b2, b3, b4 = st.columns(4)
             if b1.button("↻ Retry failed", key="pk_retry_all", use_container_width=True,
                          disabled=busy or not (counts["failed"] or counts["stopped"])):
