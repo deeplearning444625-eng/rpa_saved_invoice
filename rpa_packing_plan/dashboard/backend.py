@@ -586,9 +586,10 @@ class Runner:
                 if self.worker is not None and not self.running and self.cur_id is None:
                     self._close_worker()  # batch over / paused / stopped -> close the browser
                 continue
-            rows = q("SELECT * FROM jobs WHERE status='queued' AND NOT (invoice LIKE '% [2/2]' AND NOT EXISTS "
+            # Part 2 waits only while its part 1 still EXISTS and is not done (so "Clear done" / removing part 1 never blocks it).
+            rows = q("SELECT * FROM jobs WHERE status='queued' AND NOT (invoice LIKE '% [2/2]' AND EXISTS "
                      "(SELECT 1 FROM jobs p WHERE p.batch=jobs.batch AND p.invoice=replace(jobs.invoice,' [2/2]',' [1/2]') "
-                     "AND p.status='done')) ORDER BY id LIMIT 1")
+                     "AND p.status<>'done')) ORDER BY id LIMIT 1")
             if not rows:
                 # queue finished: every job that FAILED in this loop gets exactly one more run, now (not right after the failure)
                 again = []
