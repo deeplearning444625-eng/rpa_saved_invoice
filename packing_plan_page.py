@@ -303,11 +303,12 @@ def render_packing_plan(other_busy: bool = False):
                               disabled=busy, key="pk_o_rerun")
         o_speed = st.checkbox("Check internet speed before Start", value=settings["speed_check"], disabled=busy,
                               key="pk_o_speed")
-        o_split = st.checkbox("Split run: invoices with more than 100 POs run as 2 loops",
+        o_split = st.checkbox("Split run: invoices with more than 100 POs are queued as 2 runs (part 2 starts after part 1 is done)",
                               value=settings.get("split_run", False), disabled=busy, key="pk_o_split",
-                              help="Off: every invoice runs as one loop. On: an invoice with more than 100 POs is "
-                                   "run as 2 Packing Plans (a carton and its POs are never split). Invoices with "
-                                   "100 POs or fewer are not affected.")
+                              help="Off: every invoice is one run. On: when you queue an invoice with more than 100 POs it becomes "
+                                   "2 rows, e.g. SC260530 [1/2] and [2/2], each its own Packing Plan. Part 2 only "
+                                   "starts after part 1 is Done (a carton and its POs are never split). Tick it "
+                                   "BEFORE you queue the invoice. Invoices with 100 POs or fewer are not affected.")
         with st.expander("More"):
             o_head = st.checkbox("Headless browser", value=settings["headless"], disabled=busy, key="pk_o_head")
         if not IS_WINDOWS:
@@ -500,8 +501,9 @@ def render_packing_plan(other_busy: bool = False):
                              disabled=not j.get("invoice") or j["status"] == "running",
                              help="Remove every not-yet-successful job of this invoice."):
                     ids = [r["id"] for r in bk.q(
-                        "SELECT id FROM jobs WHERE invoice=? AND status IN ('queued','invalid','failed','stopped')",
-                        (j["invoice"],))]
+                        "SELECT id FROM jobs WHERE invoice IN (?,?,?) AND status IN ('queued','invalid','failed','stopped')",
+                        (bk.base_invoice(j["invoice"]), bk.base_invoice(j["invoice"]) + " [1/2]",
+                         bk.base_invoice(j["invoice"]) + " [2/2]"))]
                     for i in ids:
                         bk.x("DELETE FROM jobs WHERE id=?", (i,))
                         (bk.JOB_LOGS / f"job_{i}.log").unlink(missing_ok=True)
