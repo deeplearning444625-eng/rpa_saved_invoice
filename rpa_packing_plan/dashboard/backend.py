@@ -268,13 +268,61 @@ def _fnum(d: Decimal) -> str:
     return format(d.normalize(), "f")
 
 
+# ---- split run (queue time): an invoice with MORE than SPLIT_ABOVE_POS unique POs becomes 2 jobs ---------------
+SPLIT_ABOVE_POS = 100
+PART_RE = re.compile(r" \[(\d)/2\]$")          # "SC260530 [1/2]"  /  "SC260530 [2/2]"
+
+
+def base_invoice(inv: str) -> str:
+    """'SC260530 [2/2]' -> 'SC260530'."""
+    return PART_RE.sub("", inv or "")
+
+
+def split_cartons_two(cartons: list[dict]) -> list[list[dict]]:
+    """EXACTLY 2 parts, as even as possible by unique POs. A carton is never cut; cartons that share a PO
+    (directly or through a chain) are glued into one block that stays in one part. Returns [] if it cannot be split."""
+    n = len(cartons)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[str, int] = {}
+    for i, c in enumerate(cartons):
+        for p in c["pos"]:
+            if p in owner:
+                parent[find(i)] = find(owner[p])
+            else:
+                owner[p] = i
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    blocks = sorted(groups.values(), key=lambda bl: bl[0])
+    if len(blocks) < 2:
+        return []
+    sizes = [len({p for i in bl for p in cartons[i]["pos"]}) for bl in blocks]
+    total, run, best = sum(sizes), 0, None
+    for k in range(1, len(blocks)):
+        run += sizes[k - 1]
+        diff = abs(total - 2 * run)
+        if best is None or diff < best[0]:
+            best = (diff, k)
+    k = best[1]
+    first = sorted(i for bl in blocks[:k] for i in bl)
+    second = sorted(i for bl in blocks[k:] for i in bl)
+    return [[cartons[i] for i in first], [cartons[i] for i in second]]
+
+
 def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
     """rows = one dict per CARTON (po list, pkg, nw, gw, optional invoice / carton / qty).
     One JOB is made per invoice (all its cartons, in order). Rows without an invoice become one
     single-carton job each. A job with any bad carton is stored as 'invalid' with the reason, because
     the bot ends an invoice with Preview and must never do that on a half-packed invoice."""
     act = q("SELECT po,invoice FROM jobs WHERE status IN ('queued','running')")
-    active = {r["invoice"] or r["po"] for r in act}
+    active = {base_invoice(r["invoice"]) or r["po"] for r in act}
     groups: dict[str, list[dict]] = {}
     for i, r in enumerate(rows):
         groups.setdefault(r.get("invoice") or f"\0{i}", []).append(r)
@@ -298,24 +346,37 @@ def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
         dup = inv or ",".join(pos)
         if not errs and (dup in active or dup in seen):
             errs.append("Duplicate - " + (f"invoice {inv}" if inv else "this PO") + " is already in the queue")
-        try:
-            nw_sum = _fnum(sum((Decimal(c["nw"]) for c in cartons), Decimal(0)))
-            gw_sum = _fnum(sum((Decimal(c["gw"]) for c in cartons), Decimal(0)))
-        except InvalidOperation:
-            nw_sum = gw_sum = ""
-        cnt = Counter(c["pkg"] for c in cartons)
-        pkg = ", ".join(f"{k} x{v}" if v > 1 else k for k, v in cnt.items())
-        x(
-            "INSERT INTO jobs (batch,source,row_no,po,pkg,nw,gw,plan,invoice,carton,only,cartons,customer,country,status,message,created) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (batch, source, g[0].get("row_no"), ",".join(pos), pkg, nw_sum, gw_sum, "", inv, f"{len(cartons)} ctn", 0,
-             json.dumps(cartons), customer, country, "invalid" if errs else "queued", "; ".join(errs)[:500], now()),
-        )
+
+        # Options > "Split run": more than 100 unique POs -> 2 queue rows; part 2 only starts after part 1 is DONE.
+        parts, labels = [cartons], [inv]
+        if inv and not errs and load_settings().get("split_run", False) and len(pos) > SPLIT_ABOVE_POS:
+            halves = split_cartons_two(cartons)
+            if halves:
+                parts, labels = halves, [f"{inv} [1/2]", f"{inv} [2/2]"]
+        for pi, (part, label) in enumerate(zip(parts, labels), 1):
+            ppos = list(dict.fromkeys(p for c in part for p in c["pos"]))
+            try:
+                nw_sum = _fnum(sum((Decimal(c["nw"]) for c in part), Decimal(0)))
+                gw_sum = _fnum(sum((Decimal(c["gw"]) for c in part), Decimal(0)))
+            except InvalidOperation:
+                nw_sum = gw_sum = ""
+            cnt = Counter(c["pkg"] for c in part)
+            pkg = ", ".join(f"{k} x{v}" if v > 1 else k for k, v in cnt.items())
+            msg = "; ".join(errs)[:500]
+            if not errs and len(parts) == 2 and pi == 2:
+                msg = "Waits for part 1 to finish"
+            x(
+                "INSERT INTO jobs (batch,source,row_no,po,pkg,nw,gw,plan,invoice,carton,only,cartons,customer,country,status,message,created) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (batch, source, g[0].get("row_no"), ",".join(ppos), pkg, nw_sum, gw_sum, "", label, f"{len(part)} ctn", 0,
+                 json.dumps(part), customer, country, "invalid" if errs else "queued", msg, now()),
+            )
+            if not errs:
+                added += 1
+                n_cartons += len(part)
         if errs:
             bad += 1
         else:
-            added += 1
-            n_cartons += len(cartons)
             seen.add(dup)
     return {"added": added, "invalid": bad, "cartons": n_cartons}
 
@@ -509,7 +570,9 @@ class Runner:
                 if self.worker is not None and not self.running and self.cur_id is None:
                     self._close_worker()  # batch over / paused / stopped -> close the browser
                 continue
-            rows = q("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1")
+            rows = q("SELECT * FROM jobs WHERE status='queued' AND NOT (invoice LIKE '% [2/2]' AND NOT EXISTS "
+                     "(SELECT 1 FROM jobs p WHERE p.batch=jobs.batch AND p.invoice=replace(jobs.invoice,' [2/2]',' [1/2]') "
+                     "AND p.status='done')) ORDER BY id LIMIT 1")
             if not rows:
                 # queue finished: every job that FAILED in this loop gets exactly one more run, now (not right after the failure)
                 again = []
@@ -613,9 +676,9 @@ class Runner:
         kw = {"start_new_session": True} if os.name != "nt" else {}
         if LOOP_MODE:
             cfile = cmd[cmd.index("--cartons-file") + 1]
-            # Options > "Split run": the worker runs an invoice with more than 100 POs as 2 loops.
+            # Split run is done at queue time (insert_jobs): every job is already one loop, so the worker never splits again.
             job_line = json.dumps({"cartons_file": cfile, "id": jid,
-                                   "split_run": bool(load_settings().get("split_run", False))}) + "\n"
+                                   "split_run": False}) + "\n"
             proc = self._get_worker("--headless" in cmd, "--fresh" in cmd, env, kw)
             try:
                 proc.stdin.write(job_line)
