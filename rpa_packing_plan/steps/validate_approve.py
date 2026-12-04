@@ -60,7 +60,10 @@ class ValidateApproveStep(Step):
             self.log.info("Plan is already validated (Approve is showing) - skipping Validate")
         else:
             with self.timed("validate"):
-                btn = self.first_visible(self.VALIDATE, timeout=20000)
+                try:
+                    btn = self.first_visible(self.VALIDATE, timeout=20000)
+                except RuntimeError as e:
+                    raise RuntimeError(f"Validate button not found on the Preview page.\n{e}") from None
                 self.log.info("Step 7: clicking Validate")
                 btn.click()
                 self.page.wait_for_load_state("domcontentloaded")
@@ -70,7 +73,10 @@ class ValidateApproveStep(Step):
 
         # ---- 8. Approve --------------------------------------------------
         with self.timed("approve"):
-            btn = self.first_visible(self.APPROVE, timeout=20000)
+            try:
+                btn = self.first_visible(self.APPROVE, timeout=20000)
+            except RuntimeError as e:
+                raise RuntimeError(f"Approve button not found on the Preview page.\n{e}") from None
             self.log.info("Step 8: clicking Approve")
             btn.click()
             self.page.wait_for_load_state("domcontentloaded")
