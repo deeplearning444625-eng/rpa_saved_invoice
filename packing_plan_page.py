@@ -13,14 +13,19 @@ the same code the standalone Flask dashboard uses, so both UIs always agree.
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
+import re
+import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from openpyxl import load_workbook
 
 BASE = Path(__file__).parent
 PK_DIR = BASE / "rpa_packing_plan"
@@ -64,6 +69,8 @@ def _backend():
 
 def is_busy() -> bool:
     """True while the packing robot has work in progress. Never loads the backend by itself (cheap for other pages)."""
+    if _VAL_RUNNER is not None and _VAL_RUNNER.running:
+        return True
     m = sys.modules.get(BACKEND_NAME)
     if m is None:
         return False
@@ -150,11 +157,7 @@ def _show_health(h: dict):
 
 
 # ---------------------------------------------------------------- the page
-def render_packing_plan(other_busy: bool = False):
-    st.title("📋 Nexus Packing Plan Robot")
-    st.caption("Upload the buyer's packing plan → cartons are split and sizes become TAC codes → the robot creates the "
-               "Packing Plan of each invoice in Infor Nexus: every carton is packed, then Preview - and, if you tick the option, "
-               "the plan is Validated and Approved.")
+def _render_create(other_busy: bool = False):
 
     if not BACKEND_FILE.exists():
         st.error(f"The Packing Plan project was not found. Put the folder `rpa_packing_plan` (from rpa_packing_plan.zip) "
@@ -578,3 +581,256 @@ def render_packing_plan(other_busy: bool = False):
     if busy:                                       # auto-refresh while the robot is running
         time.sleep(1.5)
         st.rerun()
+
+
+# ================================================================ "Validate plans": pick ONE PO per invoice -> Validate
+class _ValRunner:
+    """Runs `main.py --flow validate` once per invoice, one after the other, in a background thread."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items: list[dict] = []
+        self.running = False
+        self.stop_flag = False
+        self.proc = None
+
+    def start(self, bk, items: list[dict], approve: bool, headless: bool):
+        with self.lock:
+            if self.running:
+                return
+            self.items = [dict(i, status="queued", message="", seconds="") for i in items]
+            self.running, self.stop_flag = True, False
+        threading.Thread(target=self._loop, args=(bk, approve, headless), daemon=True).start()
+
+    def stop(self):
+        with self.lock:
+            self.stop_flag = True
+            p = self.proc
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _set(self, it: dict, **kw):
+        with self.lock:
+            it.update(kw)
+
+    def _loop(self, bk, approve: bool, headless: bool):
+        try:
+            try:
+                bk.ensure_bot_deps(lambda *_: None)
+            except Exception:  # noqa: BLE001
+                pass
+            env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "COLUMNS": "260",
+                   "NO_COLOR": "1", "TERM": "dumb"}
+            ansi = getattr(bk, "ANSI", re.compile(r"\x1b\[[0-9;]*[A-Za-z]"))
+            for it in list(self.items):
+                if self.stop_flag:
+                    self._set(it, status="stopped")
+                    continue
+                self._set(it, status="running")
+                cmd = [sys.executable, "-u", str(bk.ROOT / "main.py"), "--flow", "validate", "--po", it["po"]]
+                if it.get("plan"):
+                    cmd += ["--plan", it["plan"]]
+                if approve:
+                    cmd.append("--approve")
+                if headless:
+                    cmd.append("--headless")
+                log_path = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', it['invoice'])}.log"
+                t0, last_err = time.monotonic(), ""
+                try:
+                    kw = {"start_new_session": True} if os.name != "nt" else {}
+                    proc = subprocess.Popen(cmd, cwd=bk.ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", **kw)
+                    with self.lock:
+                        self.proc = proc
+                    with open(log_path, "w", encoding="utf-8") as f:
+                        f.write("$ " + " ".join(cmd[2:]) + "\n")
+                        for raw in proc.stdout:  # type: ignore[union-attr]
+                            line = ansi.sub("", raw.rstrip("\r\n"))
+                            f.write(line + "\n")
+                            f.flush()
+                            if " failed:" in line or "ERROR" in line:
+                                last_err = line
+                    rc = proc.wait()
+                except Exception as e:  # noqa: BLE001
+                    rc, last_err = 1, f"Could not start the robot: {e}"
+                secs = round(time.monotonic() - t0, 1)
+                if self.stop_flag and rc != 0:
+                    self._set(it, status="stopped", message="Stopped", seconds=secs)
+                elif rc == 0:
+                    self._set(it, status="done", seconds=secs,
+                              message="Validated + approved" if approve else "Validated")
+                else:
+                    self._set(it, status="failed", seconds=secs, message=(last_err or "See the log")[-300:])
+        finally:
+            with self.lock:
+                self.running, self.proc = False, None
+
+
+_VAL_RUNNER: _ValRunner | None = None
+
+
+@st.cache_resource
+def _val_runner_cached() -> _ValRunner:
+    return _ValRunner()
+
+
+def _val_runner() -> _ValRunner:
+    global _VAL_RUNNER
+    _VAL_RUNNER = _val_runner_cached()
+    return _VAL_RUNNER
+
+
+def _norm(v) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(v or "").lower())
+
+
+def _cell(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def _read_validate_list(raw: bytes):
+    """Buyer packing plan (.xlsx) -> one row per invoice: invoice, all POs, the plan number if the file has one.
+    Needs the columns 'Inv No.' and 'PO Number'; 'PACKING PLAN' (the Nexus plan number) is optional."""
+    wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    inv: dict[str, dict] = {}
+    for ws in wb.worksheets:
+        hdr = None
+        for n, row in enumerate(ws.iter_rows(values_only=True)):
+            if hdr is None:
+                if n > 15:
+                    break
+                names = [_norm(c) for c in row]
+                if "invno" in names and "ponumber" in names:
+                    hdr = {"inv": names.index("invno"), "po": names.index("ponumber"),
+                           "plan": names.index("packingplan") if "packingplan" in names else None}
+                continue
+            g = lambda i: row[i] if i is not None and i < len(row) else None  # noqa: E731
+            no, po = _cell(g(hdr["inv"])), _cell(g(hdr["po"]))
+            if not no or not po:
+                continue
+            d = inv.setdefault(no, {"invoice": no, "pos": [], "plan": ""})
+            if po not in d["pos"]:
+                d["pos"].append(po)
+            plan = _cell(g(hdr["plan"]))
+            if not d["plan"] and plan.isdigit() and len(plan) >= 6:
+                d["plan"] = plan
+        if hdr:
+            break
+    if not inv:
+        return [], "No rows found - the sheet needs the columns 'Inv No.' and 'PO Number'."
+    return list(inv.values()), ""
+
+
+VAL_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ done", "failed": "❌ failed", "stopped": "⏹ stopped"}
+
+
+def _render_validate(other_busy: bool = False):
+    st.subheader("Validate existing Packing Plans")
+    st.caption("For every invoice the robot takes ONE PO, finds its order in Infor Nexus (Applications → Orders → search → "
+               "open the order), opens the Packing Plan and clicks **Validate**. Nothing is created or changed except the "
+               "validation.")
+    if not BACKEND_FILE.exists():
+        st.error(f"The Packing Plan project was not found - expected `{BACKEND_FILE}`.")
+        return
+    main_py = PK_DIR / "main.py"
+    if not (PK_DIR / "steps" / "validate_approve.py").exists() or '"validate"' not in (
+            main_py.read_text("utf-8", errors="replace") if main_py.exists() else ""):
+        st.error("The engine does not have the Validate flow yet. Copy the new `main.py` and `steps/validate_approve.py` "
+                 "into `rpa_packing_plan/`, then reboot the app.")
+        return
+    try:
+        bk = _backend()
+    except Exception as e:  # noqa: BLE001
+        st.error(f"The Packing Plan engine could not start: {e}")
+        return
+    vr = _val_runner()
+    running = vr.running
+    blocked = (bk.runner.state() != "idle") or other_busy
+    if not bk.env_status()["credentials"]:
+        st.error("Nexus login is missing: set NEXUS_USER_3 / NEXUS_PASS_3 in `.env` or in Secrets.")
+    if blocked and not running:
+        st.caption("Another robot is running - wait for it to finish (they share the same Nexus account).")
+
+    up = st.file_uploader("Buyer's packing plan (.xlsx) - the invoices and their POs are read automatically",
+                          type=["xlsx", "xlsm"], key="pk_v_up", disabled=running or blocked)
+    if up is not None:
+        key = f"{up.name}-{up.size}"
+        if st.session_state.get("pk_v_key") != key:
+            rows, err = _read_validate_list(up.getvalue())
+            st.session_state.update(pk_v_key=key, pk_v_rows=rows, pk_v_err=err)
+    else:
+        for k in ("pk_v_key", "pk_v_rows", "pk_v_err"):
+            st.session_state.pop(k, None)
+
+    items: list[dict] = []
+    if st.session_state.get("pk_v_err"):
+        st.error(st.session_state["pk_v_err"])
+    elif st.session_state.get("pk_v_rows"):
+        rows = st.session_state["pk_v_rows"]
+        st.success(f"{len(rows)} invoice(s) found. The first PO of each invoice is used - change it in the table if you "
+                   "want another one. Leave 'plan' empty to open the first plan with status New.")
+        df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "POs": len(r["pos"]), "PO to search": r["pos"][0],
+                            "plan": r["plan"]} for r in rows])
+        ed = st.data_editor(df, hide_index=True, use_container_width=True, key="pk_v_ed",
+                            disabled=["invoice", "POs"] if not running else list(df.columns),
+                            column_config={"run": st.column_config.CheckboxColumn("run"),
+                                           "PO to search": st.column_config.TextColumn("PO to search"),
+                                           "plan": st.column_config.TextColumn("plan", help="Nexus plan number (optional)")})
+        for _, r in ed.iterrows():
+            po = _cell(r["PO to search"])
+            if r["run"] and po:
+                items.append({"invoice": _cell(r["invoice"]), "po": po, "plan": _cell(r["plan"])})
+
+    do_approve = st.checkbox("Also click Approve after Validate", value=False, disabled=running, key="pk_v_approve",
+                             help="Off: the robot stops after Validate. On: it also clicks Approve - final in Nexus.")
+    if do_approve:
+        st.warning("Approve is final in Nexus. Try one invoice first.")
+    settings = bk.load_settings()
+    headless = (not IS_WINDOWS) or bool(settings.get("headless"))
+    c1, c2 = st.columns(2)
+    if c1.button(f"▶ Validate {len(items)} invoice(s)", type="primary", key="pk_v_start", use_container_width=True,
+                 disabled=running or blocked or not items or not bk.env_status()["credentials"]):
+        vr.start(bk, items, do_approve, headless)
+        st.rerun()
+    if c2.button("■ Stop", key="pk_v_stop", use_container_width=True, disabled=not running):
+        vr.stop()
+        time.sleep(1)
+        st.rerun()
+
+    with vr.lock:
+        view = [dict(i) for i in vr.items]
+    if view:
+        n_done = sum(i["status"] == "done" for i in view)
+        st.progress(sum(i["status"] in ("done", "failed", "stopped") for i in view) / len(view),
+                    text=f"{n_done} done · {sum(i['status'] == 'failed' for i in view)} failed · {len(view)} total")
+        st.dataframe(pd.DataFrame([{"invoice": i["invoice"], "PO": i["po"], "plan": i["plan"],
+                                    "status": VAL_ICON.get(i["status"], i["status"]), "seconds": i["seconds"],
+                                    "message": i["message"]} for i in view]),
+                     hide_index=True, use_container_width=True)
+        pick = st.selectbox("Log of", [i["invoice"] for i in view], key="pk_v_pick")
+        lp = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', pick)}.log"
+        st.code("\n".join(lp.read_text("utf-8", errors="replace").splitlines()[-60:]) if lp.exists() else "(no log yet)",
+                language="text")
+    if running:
+        time.sleep(1.5)
+        st.rerun()
+
+
+def render_packing_plan(other_busy: bool = False):
+    st.title("📋 Nexus Packing Plan Robot")
+    t_create, t_val = st.tabs(["📋 Create packing plans", "✅ Validate plans"])
+    val_running = _val_runner().running
+    with t_create:
+        st.caption("Upload the buyer's packing plan → cartons are split and sizes become TAC codes → the robot creates the "
+                   "Packing Plan of each invoice in Infor Nexus: every carton is packed, then Preview - and, if you tick "
+                   "the option, the plan is Validated and Approved.")
+        _render_create(other_busy or val_running)
+    with t_val:
+        _render_validate(other_busy)
