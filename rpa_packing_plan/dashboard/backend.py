@@ -273,6 +273,17 @@ SPLIT_ABOVE_POS = 100
 PART_RE = re.compile(r" \[(\d)/2\]$")          # "SC260530 [1/2]"  /  "SC260530 [2/2]"
 
 
+def split_note(out: dict) -> str:
+    """One line for the 'Queued ...' message: tells whether the >100 PO invoices were split."""
+    if not out.get("big"):
+        return ""
+    if out["split"]:
+        return f" - {out['split']} invoice(s) with more than 100 POs split into 2 runs"
+    if not out.get("split_on"):
+        return f" - {out['big']} invoice(s) have more than 100 POs but Split run is OFF (tick it, then queue again)"
+    return f" - {out['big']} invoice(s) have more than 100 POs but could not be split (cartons share POs)"
+
+
 def base_invoice(inv: str) -> str:
     """'SC260530 [2/2]' -> 'SC260530'."""
     return PART_RE.sub("", inv or "")
@@ -327,7 +338,9 @@ def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
     for i, r in enumerate(rows):
         groups.setdefault(r.get("invoice") or f"\0{i}", []).append(r)
     seen: set[str] = set()
-    added = bad = n_cartons = 0
+    added = bad = n_cartons = n_split = 0
+    split_on = bool(load_settings().get("split_run", False))
+    n_big = 0   # invoices with more than 100 POs
     for key, g in groups.items():
         inv = "" if key.startswith("\0") else key
         cartons, errs = [], []
@@ -349,10 +362,13 @@ def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
 
         # Options > "Split run": more than 100 unique POs -> 2 queue rows; part 2 only starts after part 1 is DONE.
         parts, labels = [cartons], [inv]
-        if inv and not errs and load_settings().get("split_run", False) and len(pos) > SPLIT_ABOVE_POS:
-            halves = split_cartons_two(cartons)
-            if halves:
-                parts, labels = halves, [f"{inv} [1/2]", f"{inv} [2/2]"]
+        if inv and not errs and len(pos) > SPLIT_ABOVE_POS:
+            n_big += 1
+            if split_on:
+                halves = split_cartons_two(cartons)
+                if halves:
+                    parts, labels = halves, [f"{inv} [1/2]", f"{inv} [2/2]"]
+                    n_split += 1
         for pi, (part, label) in enumerate(zip(parts, labels), 1):
             ppos = list(dict.fromkeys(p for c in part for p in c["pos"]))
             try:
@@ -378,7 +394,7 @@ def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
             bad += 1
         else:
             seen.add(dup)
-    return {"added": added, "invalid": bad, "cartons": n_cartons}
+    return {"added": added, "invalid": bad, "cartons": n_cartons, "split": n_split, "big": n_big, "split_on": split_on}
 
 
 # --------------------------------------------------------------------------- excel
