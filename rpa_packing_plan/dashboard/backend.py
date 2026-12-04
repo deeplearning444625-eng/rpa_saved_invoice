@@ -69,7 +69,8 @@ LOOP_MODE = os.getenv("DASH_LOOP", "1") != "0" and not RPA_CMD_OVERRIDE
 WORKER_OVERRIDE = os.getenv("DASH_WORKER_CMD", "")  # testing hook: replaces "python rpa_worker.py"
 
 # On a server without a display set DASH_DEFAULT_HEADLESS=1 (a visible Chromium cannot start there).
-DEFAULT_SETTINGS = {"headless": os.getenv("DASH_DEFAULT_HEADLESS", "0").strip().lower() in {"1", "true", "yes", "y"}, "stop_on_fail": False, "fresh_login": False, "speed_check": True, "rerun_failed": True}
+DEFAULT_SETTINGS = {"headless": os.getenv("DASH_DEFAULT_HEADLESS", "0").strip().lower() in {"1", "true", "yes", "y"}, "stop_on_fail": False, "fresh_login": False, "speed_check": True, "rerun_failed": True,
+                    "split_on_fail": False}  # split_on_fail: an invoice with > 100 POs that FAILED is re-run as 2 loops (rpa_worker.py)
 TOTAL_STEPS = 5 if LOOP_MODE else 4  # Login, Find order/Navigate, Order selection, Item Packing (+ Preview in loop mode)
 
 # --------------------------------------------------------------------------- bot dependencies
@@ -612,14 +613,18 @@ class Runner:
         kw = {"start_new_session": True} if os.name != "nt" else {}
         if LOOP_MODE:
             cfile = cmd[cmd.index("--cartons-file") + 1]
+            # Run options > "Split on failure": the worker runs the invoice normally first and only if it FAILS
+            # (and has more than 100 POs) re-runs it as 2 loops.
+            job_line = json.dumps({"cartons_file": cfile, "id": jid,
+                                   "split_on_fail": bool(load_settings().get("split_on_fail", False))}) + "\n"
             proc = self._get_worker("--headless" in cmd, "--fresh" in cmd, env, kw)
             try:
-                proc.stdin.write(json.dumps({"cartons_file": cfile, "id": jid}) + "\n")
+                proc.stdin.write(job_line)
                 proc.stdin.flush()
             except Exception as e:  # noqa: BLE001 - worker died between two invoices: start a new one and retry once
                 self.worker = None
                 proc = self._get_worker("--headless" in cmd, "--fresh" in cmd, env, kw)
-                proc.stdin.write(json.dumps({"cartons_file": cfile, "id": jid}) + "\n")
+                proc.stdin.write(job_line)
                 proc.stdin.flush()
         else:
             proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
