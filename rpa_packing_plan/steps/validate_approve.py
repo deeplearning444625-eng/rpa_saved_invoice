@@ -25,6 +25,7 @@ def _btn(text: str) -> list[str]:
 
 class ValidateApproveStep(Step):
     name = "validate_approve"
+    approve = True     # main.py sets this to False for "validate only" runs (--flow validate without --approve)
 
     VALIDATE = _btn("Validate")
     APPROVE = _btn("Approve")
@@ -70,6 +71,10 @@ class ValidateApproveStep(Step):
                 if not self._wait_until(self.APPROVE, 60000, True):
                     raise RuntimeError("Validate was clicked but the Approve button never appeared - the plan probably "
                                        f"has validation errors.\n{self.page_text(600)}")
+
+        if not self.approve:
+            self.log.info("Packing Plan validated (Approve not requested - left for you)")
+            return
 
         # ---- 8. Approve --------------------------------------------------
         with self.timed("approve"):
