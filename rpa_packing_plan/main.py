@@ -30,6 +30,9 @@ FLOWS = {
     # one run = one invoice: Login > Applications > Print-Scan-Ship > Create Packing Plan > Order selection (all POs)
     # > for every carton: Item Packing ... UPDATE > Order Selection > Next > Next ... > Preview
     "invoice": [LoginStep, NavigateToPackingPlanStep, OrderSelectionStep, InvoicePackingStep],
+    # validate an EXISTING plan: Login > Applications > Orders > search ONE PO of the invoice > open the order > open the
+    # Packing Plan (--plan, else the first plan with status New) > Validate [> Approve with --approve]
+    "validate": [LoginStep, FindOrderStep, ValidateApproveStep],
 }
 
 
@@ -46,6 +49,8 @@ def main() -> int:
     ap.add_argument("--only-pos", help="comma separated POs: tick only these rows on the Item Packing page (one carton of a multi-carton invoice)")
     ap.add_argument("--validate-approve", action="store_true",
                     help="invoice flow: after Preview also click Validate and then Approve in Nexus")
+    ap.add_argument("--approve", action="store_true",
+                    help="validate flow: after Validate also click Approve (without it the robot stops after Validate)")
     ap.add_argument("--fresh", action="store_true", help="ignore saved session")
     args = ap.parse_args()
 
@@ -77,6 +82,7 @@ def main() -> int:
             return 2
         object.__setattr__(cfg, "cartons_file", args.cartons_file)
         object.__setattr__(cfg, "po_number", ",".join(all_pos))  # every PO of the invoice goes into the Order(s) box
+    ValidateApproveStep.approve = bool(args.approve) if flow == "validate" else True   # validate flow: Approve is optional
     steps = list(FLOWS[flow])
     if args.validate_approve:
         if flow != "invoice":
