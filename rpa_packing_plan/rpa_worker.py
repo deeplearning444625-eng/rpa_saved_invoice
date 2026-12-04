@@ -14,13 +14,14 @@ Crash protection:
     the slow Step 2 / Step 3.
   * If resuming does not work, it falls back to the old behaviour (full restart with all cartons).
 
-Split on failure (new, optional - switch in the dashboard, or --split-on-fail):
-  * Every invoice is run normally first (ONE loop, ONE Packing Plan). If it succeeds, it is kept as is.
-  * If it FAILS and the invoice has MORE than SPLIT_ABOVE_POS (100) unique POs, it is run again as exactly
-    2 loops (2 Packing Plans). A carton is never split and a PO is never split: cartons that share a PO
-    always stay in the same loop.
-  * The dashboard sends the switch per job:  {"cartons_file": "...", "id": 804, "split_on_fail": true}
-  * The dashboard still sees ONE @@JOB_DONE per invoice.
+Split run (optional - tick it in the dashboard, or start with --split-run):
+  * OFF (default): every invoice runs as ONE loop, ONE Packing Plan.
+  * ON: an invoice with MORE than SPLIT_ABOVE_POS (100) unique POs runs as exactly 2 loops (2 Packing Plans).
+    Invoices with 100 POs or fewer still run as one loop. A carton is never split and a PO is never split:
+    cartons that share a PO always stay in the same loop.
+  * The dashboard sends the switch per job:  {"cartons_file": "...", "id": 804, "split_run": true}
+  * The dashboard still sees ONE @@JOB_DONE per invoice. Re-running failed jobs is NOT done here - that is
+    the dashboard's own "Rerun failed jobs" option.
 
 Run by hand (type/paste one JSON line per invoice):  py rpa_worker.py
 """
@@ -52,7 +53,7 @@ RESUME_ENABLED = False
 RESUME_MAX_AGE_S = 12 * 3600   # a saved plan older than this is not resumed
 RESUME_MAX_TRIES = 2           # resume attempts on the same plan before falling back to a full restart
 
-SPLIT_ABOVE_POS = 100          # an invoice with MORE unique POs than this may be re-run as 2 loops
+SPLIT_ABOVE_POS = 100          # split run: an invoice with MORE unique POs than this runs as 2 loops
 
 
 def _emit(ok: bool, error: str = "") -> None:
@@ -304,33 +305,29 @@ def _run_part(page, base_cfg: Settings, log, cartons_file: str, first: bool):
     return False, summary + last, page
 
 
-def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool, split_on_fail: bool = False):
-    """One invoice. Runs it normally first. If that fails, split_on_fail is on and the invoice has more than
-    SPLIT_ABOVE_POS unique POs, it is run again as exactly 2 loops. Returns (ok, error_message, page)."""
+def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool, split_run: bool = False):
+    """One invoice. split_run OFF = one loop. split_run ON and more than SPLIT_ABOVE_POS unique POs = exactly
+    2 loops (2 Packing Plans). Returns (ok, error_message, page)."""
+    if not split_run:
+        return _run_part(page, base_cfg, log, cartons_file, first)
+
     try:
         cartons = json.loads(open(cartons_file, encoding="utf-8").read())
     except Exception as e:  # noqa: BLE001
         log.error(f"Attempt 1 failed: carton file {cartons_file} could not be read ({e})")
         return False, f"carton file could not be read ({e})", page
 
-    ok, err, page = _run_part(page, base_cfg, log, cartons_file, first)
-    if ok or not split_on_fail:
-        return ok, err, page
-    if "Login failed" in err:   # never retry a rejected login
-        return ok, err, page
-
     total_pos = _count_pos(cartons)
     if total_pos <= SPLIT_ABOVE_POS:
-        log.info(f"Failed, but only {total_pos} POs (split needs more than {SPLIT_ABOVE_POS}) - no split re-run")
-        return ok, err, page
+        return _run_part(page, base_cfg, log, cartons_file, first)
 
     halves = _split_two(cartons)
     if not halves:
-        log.warning(f"{total_pos} POs but the cartons share POs and cannot be split - no split re-run")
-        return ok, err, page
+        log.warning(f"{total_pos} POs but the cartons share POs and cannot be split - running as ONE loop")
+        return _run_part(page, base_cfg, log, cartons_file, first)
 
-    log.info(f"[bold yellow]Failed without split ({total_pos} POs > {SPLIT_ABOVE_POS}) - "
-             f"re-running as 2 loops ({_count_pos(halves[0])} + {_count_pos(halves[1])} POs)[/bold yellow]")
+    log.info(f"[bold yellow]Split run: {total_pos} POs > {SPLIT_ABOVE_POS} - 2 loops "
+             f"({_count_pos(halves[0])} + {_count_pos(halves[1])} POs)[/bold yellow]")
     src = Path(cartons_file)
     part_files = []
     try:
@@ -340,10 +337,10 @@ def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool, split
             part_files.append(pf)
 
         for i, (pf, half) in enumerate(zip(part_files, halves), 1):
-            log.info(f"[bold cyan]>> Split loop {i}/2 ({_count_pos(half)} POs, {len(half)} carton(s))[/bold cyan]")
-            ok2, err2, page = _run_part(page, base_cfg, log, str(pf), True)   # True = fresh login after the failure
-            if not ok2:   # do not start loop 2 after a failed loop 1
-                return False, f"[split loop {i}/2] {err2}", page
+            log.info(f"[bold cyan]>> Loop {i}/2 ({_count_pos(half)} POs, {len(half)} carton(s))[/bold cyan]")
+            ok, err, page = _run_part(page, base_cfg, log, str(pf), first and i == 1)
+            if not ok:   # do not start loop 2 after a failed loop 1
+                return False, f"[loop {i}/2] {err}", page
         return True, "", page
     finally:
         for pf in part_files:
@@ -354,9 +351,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--fresh", action="store_true", help="forget the saved session first")
-    ap.add_argument("--split-on-fail", action="store_true",
-                    help="if an invoice with > SPLIT_ABOVE_POS POs fails, re-run it as 2 loops "
-                         "(a job can override this with \"split_on_fail\" in its JSON line)")
+    ap.add_argument("--split-run", action="store_true",
+                    help="run invoices with > SPLIT_ABOVE_POS POs as 2 loops "
+                         "(a job can override this with \"split_run\" in its JSON line)")
     args = ap.parse_args()
 
     cfg = Settings.load()
@@ -376,11 +373,11 @@ def main() -> int:
             try:
                 job = json.loads(raw)
                 cartons_file = job["cartons_file"]
-                split_on_fail = bool(job.get("split_on_fail", args.split_on_fail))
+                split_run = bool(job.get("split_run", args.split_run))
             except Exception:
                 _emit(False, f"bad command: {raw[:80]}")
                 continue
-            ok, err, page = run_job(page, cfg, log, cartons_file, first, split_on_fail)
+            ok, err, page = run_job(page, cfg, log, cartons_file, first, split_run)
             first = False
             try:
                 page.context.storage_state(path=str(cfg.session_file))  # keep the session for the next batch
