@@ -32,6 +32,19 @@ STATUS_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ d
                "stopped": "⏹ stopped", "invalid": "⚠️ invalid"}
 
 
+# What the robot does in Infor Nexus for every invoice (steps 7-8 are the optional Validate + Approve).
+PROCESS_STEPS = [
+    ("1", "Applications menu", "Open **Applications** in the top bar."),
+    ("2", "Orders", "Choose **Orders** (column *Sourcing*)."),
+    ("3", "Search the order", "Type the order / PO number in the **Order** box."),
+    ("4", "Apply", "Click **Apply** to filter the list."),
+    ("5", "Open the order", "Click the folder icon at the start of the order row."),
+    ("6", "Open the Packing Plan", "Under *Plans & Shipments*, click the plan number (Type = Packing Plan)."),
+    ("7", "Validate", "On *Packing Plan - Preview*, click **Validate**. *(only if the option is ticked)*"),
+    ("8", "Approve", "After validation the button becomes **Approve** - click it. *(only if the option is ticked)*"),
+]
+
+
 # ---------------------------------------------------------------- backend (loaded once per server process)
 @st.cache_resource(show_spinner="Starting the Packing Plan engine...")
 def _backend():
@@ -140,7 +153,8 @@ def _show_health(h: dict):
 def render_packing_plan(other_busy: bool = False):
     st.title("📋 Nexus Packing Plan Robot")
     st.caption("Upload the buyer's packing plan → cartons are split and sizes become TAC codes → the robot creates the "
-               "Packing Plan of each invoice in Infor Nexus: every carton is packed, then Preview.")
+               "Packing Plan of each invoice in Infor Nexus: every carton is packed, then Preview - and, if you tick the option, "
+               "the plan is Validated and Approved.")
 
     if not BACKEND_FILE.exists():
         st.error(f"The Packing Plan project was not found. Put the folder `rpa_packing_plan` (from rpa_packing_plan.zip) "
@@ -149,7 +163,7 @@ def render_packing_plan(other_busy: bool = False):
     need = ["rpa_worker.py", "main.py", "core/config.py", "core/browser.py", "core/step.py", "core/logger.py",
             "core/progress.py", "core/gateway.py", "core/session_guard.py", "core/__init__.py", "steps/__init__.py",
             "steps/login.py", "steps/navigate.py", "steps/order_search.py", "steps/invoice_packing.py",
-            "steps/item_packing.py", "steps/find_order.py", "config/carton_map.json"]
+            "steps/item_packing.py", "steps/find_order.py", "steps/validate_approve.py", "config/carton_map.json"]
     missing = [f for f in need if not (PK_DIR / f).exists()]
     if missing:
         st.error("The `rpa_packing_plan` folder is incomplete - these files are missing: " + ", ".join(f"`{m}`" for m in missing)
@@ -314,12 +328,21 @@ def render_packing_plan(other_busy: bool = False):
                                    "2 rows, e.g. SC260530 [1/2] and [2/2], each its own Packing Plan. Part 2 only "
                                    "starts after part 1 is Done (a carton and its POs are never split). Tick it "
                                    "BEFORE you queue the invoice. Invoices with 100 POs or fewer are not affected.")
+        va_ok = bool(getattr(bk, "SUPPORTS_VALIDATE_APPROVE", False))
+        o_va = st.checkbox("After Preview: Validate and Approve the Packing Plan in Nexus",
+                           value=bool(settings.get("validate_approve", False)) and va_ok, disabled=busy or not va_ok,
+                           key="pk_o_va",
+                           help="Off: the robot stops at Preview (old behaviour). On: it also clicks Validate and then "
+                                "Approve (steps 7-8 below). Approve is a final step in Nexus - try one invoice first.")
+        if not va_ok:
+            st.caption("⚠️ This option is not active yet: the engine (`rpa_packing_plan/dashboard/backend.py`) does not "
+                       "have the Validate / Approve step. Add it and set `SUPPORTS_VALIDATE_APPROVE = True`.")
         with st.expander("More"):
             o_head = st.checkbox("Headless browser", value=settings["headless"], disabled=busy, key="pk_o_head")
         if not IS_WINDOWS:
             o_head = True                       # a server has no screen
         new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed, rerun_failed=o_rerun,
-               split_run=o_split)
+               split_run=o_split, validate_approve=bool(o_va))
         if not busy and any(bool(settings.get(k)) != v for k, v in new.items()):
             bk.save_settings(new)
         if not new["headless"]:
@@ -330,8 +353,17 @@ def render_packing_plan(other_busy: bool = False):
         counts = {k: 0 for k in ("queued", "running", "done", "failed", "stopped", "invalid")}
         for j in bk.q("SELECT status FROM jobs"):
             counts[j["status"]] = counts.get(j["status"], 0) + 1
-        st.warning("This robot **creates and fills Packing Plans in Infor Nexus** (it ends each invoice with Preview). "
-                   "Try one invoice first.")
+        if new["validate_approve"]:
+            st.warning("This robot **creates, fills, Validates and APPROVES Packing Plans in Infor Nexus**. "
+                       "Approve cannot be undone from here - try one invoice first.")
+        else:
+            st.warning("This robot **creates and fills Packing Plans in Infor Nexus** (it ends each invoice with Preview). "
+                       "Try one invoice first.")
+        with st.expander("What the robot does in Nexus (step by step)"):
+            for n, title, text in PROCESS_STEPS:
+                off = n in ("7", "8") and not new["validate_approve"]
+                st.markdown(f"{'⚪' if off else '🟢'} **{n}. {title}** - {text}")
+            st.caption("Steps 1-6 always run. Steps 7-8 run only when 'Validate and Approve' is ticked in Options.")
         if other_busy:
             st.caption("Another robot is running - wait for it to finish (they share the same Nexus account).")
         c1, c2, c3 = st.columns(3)
