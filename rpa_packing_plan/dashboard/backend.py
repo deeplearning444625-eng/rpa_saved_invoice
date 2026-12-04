@@ -70,7 +70,11 @@ WORKER_OVERRIDE = os.getenv("DASH_WORKER_CMD", "")  # testing hook: replaces "py
 
 # On a server without a display set DASH_DEFAULT_HEADLESS=1 (a visible Chromium cannot start there).
 DEFAULT_SETTINGS = {"headless": os.getenv("DASH_DEFAULT_HEADLESS", "0").strip().lower() in {"1", "true", "yes", "y"}, "stop_on_fail": False, "fresh_login": False, "speed_check": True, "rerun_failed": True,
-                    "split_run": False}  # split_run: an invoice with > 100 POs runs as 2 loops (rpa_worker.py)
+                    "split_run": False,  # split_run: an invoice with > 100 POs runs as 2 loops (rpa_worker.py)
+                    "validate_approve": False}  # after Preview: click Validate, then Approve (steps/validate_approve.py)
+# The Streamlit page enables the "Validate and Approve" option only when this is True. main.py (one process per invoice,
+# DASH_LOOP=0) supports it. The loop worker (rpa_worker.py) must read "validate_approve" from the job line first.
+SUPPORTS_VALIDATE_APPROVE = not LOOP_MODE
 TOTAL_STEPS = 5 if LOOP_MODE else 4  # Login, Find order/Navigate, Order selection, Item Packing (+ Preview in loop mode)
 
 # --------------------------------------------------------------------------- bot dependencies
@@ -127,6 +131,8 @@ PHASES = [
     ("grid_rows", "PO rows in grid"),
     ("tick_po", "Tick PO rows"),
     ("pkg_plan_weights", "Pkg > Plan > Weights > UPDATE"),
+    ("validate", "Validate (Nexus)"),
+    ("approve", "Approve (Nexus)"),
     ("total", "Whole job"),
 ]
 TIMING_RE = re.compile(r"TIMING\s+(\w+)=([\d.]+)s")
@@ -667,6 +673,8 @@ class Runner:
             cmd.append("--headless")
         if self.fresh_pending:
             cmd.append("--fresh")
+        if s.get("validate_approve") and SUPPORTS_VALIDATE_APPROVE:
+            cmd.append("--validate-approve")
         return cmd
 
     def _run(self, job: dict):
@@ -695,7 +703,8 @@ class Runner:
             cfile = cmd[cmd.index("--cartons-file") + 1]
             # Split run is done at queue time (insert_jobs): every job is already one loop, so the worker never splits again.
             job_line = json.dumps({"cartons_file": cfile, "id": jid,
-                                   "split_run": False}) + "\n"
+                                   "split_run": False,
+                                   "validate_approve": "--validate-approve" in cmd}) + "\n"
             proc = self._get_worker("--headless" in cmd, "--fresh" in cmd, env, kw)
             try:
                 proc.stdin.write(job_line)
