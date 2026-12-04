@@ -231,7 +231,7 @@ def render_packing_plan(other_busy: bool = False):
                     rows = bk.tf.to_bot_rows(res, only_ok=True)
                     out = bk.insert_jobs(rows, datetime.now().strftime("%Y%m%d_%H%M%S"), res["filename"])
                     st.session_state["pk_queued_msg"] = (
-                        f"Queued {out['added']} invoice(s) ({out['cartons']} cartons)"
+                        f"Queued {out['added']} job(s) ({out['cartons']} cartons)" + bk.split_note(out)
                         + (f" - {out['invalid']} not queued (see the queue: invalid)" if out["invalid"] else ""))
                     st.rerun()
                 c2.download_button("⬇ Bot template", bk.build_template(bk.tf.to_bot_rows(res)),
@@ -265,7 +265,7 @@ def render_packing_plan(other_busy: bool = False):
                                  disabled=busy or other_busy or not rows):
                         out = bk.insert_jobs(rows, datetime.now().strftime("%Y%m%d_%H%M%S"), st.session_state["pk_tpl_name"])
                         st.session_state["pk_queued_msg"] = (
-                            f"Queued {out['added']} invoice(s) ({out['cartons']} cartons)"
+                            f"Queued {out['added']} job(s) ({out['cartons']} cartons)" + bk.split_note(out)
                             + (f" - {out['invalid']} invalid (see the queue)" if out["invalid"] else ""))
                         st.rerun()
             else:
