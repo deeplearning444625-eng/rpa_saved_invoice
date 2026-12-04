@@ -161,6 +161,11 @@ def render_packing_plan(other_busy: bool = False):
     except Exception as e:  # noqa: BLE001
         st.error(f"The Packing Plan engine could not start: {e}")
         return
+    if not hasattr(bk, "split_note"):   # an old backend.py is still loaded (cached in this server process)
+        st.error("The page is new but the Packing Plan engine in memory is the OLD one, so Split run cannot work. "
+                 "1) Check that the new `backend.py` is saved as `rpa_packing_plan/dashboard/backend.py` "
+                 "(not next to app_streamlit.py).  2) Reboot the app (Manage app > Reboot) so the engine is loaded again.")
+        return
 
     state = bk.runner.state()
     busy = state != "idle"                      # running / pausing / stopping / ready (between two jobs)
