@@ -7,12 +7,20 @@ Step 2 for the next invoice - no browser restart, no login (unless the session w
 After each invoice it prints   @@JOB_DONE {"ok": true/false, "error": "..."}   so the dashboard knows.
 When the dashboard closes stdin the worker saves the session and closes the browser.
 
-Crash protection (new):
+Crash protection:
   * Bad gateway (502/503/504): the bot refreshes the page until it loads (core/gateway.py).
   * Progress: each finished carton is remembered (core/progress.py). If carton 4 of 7 fails, the retry reopens
     the SAME Packing Plan and continues with carton 4 - it does not start again from carton 1, and it skips
     the slow Step 2 / Step 3.
   * If resuming does not work, it falls back to the old behaviour (full restart with all cartons).
+
+PO limit (new):
+  * One Packing Plan holds at most PO_LIMIT (50) unique POs.
+  * An invoice with more POs is run as 2 (or more) loops, each loop = its own Packing Plan
+    (Step 2 > Step 3 > Step 4 > Preview).
+  * A carton is NEVER split, and a PO is NEVER split: cartons that share a PO are glued together and always
+    go into the same loop.
+  * The dashboard still sees ONE @@JOB_DONE per invoice.
 
 Run by hand (type/paste one JSON line per invoice):  py rpa_worker.py
 """
@@ -43,6 +51,8 @@ from steps.order_search import OrderSelectionStep
 RESUME_ENABLED = False
 RESUME_MAX_AGE_S = 12 * 3600   # a saved plan older than this is not resumed
 RESUME_MAX_TRIES = 2           # resume attempts on the same plan before falling back to a full restart
+
+PO_LIMIT = 50                  # max unique POs in one Packing Plan (one loop)
 
 
 def _emit(ok: bool, error: str = "") -> None:
@@ -101,7 +111,7 @@ def _note_plan(page, ctx: dict) -> None:
 
 
 def _flow(page, cfg, log, ctx: dict, relogin: bool, resume: bool = False):
-    """One invoice: (Step 1 only when needed) > Step 2 > Step 3 > Step 4 > Preview.
+    """One invoice (or one loop of it): (Step 1 only when needed) > Step 2 > Step 3 > Step 4 > Preview.
     resume=True: reopen the saved Packing Plan and only do the remaining cartons + Preview."""
     def run(step):
         log.info(f"[bold]>> {step.name}[/bold]")
@@ -158,8 +168,60 @@ def _progress_paths(cfg, cartons_file: str):
     return d / f"{stem}.progress.json", d / f"{stem}.remaining.json"
 
 
-def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool):
-    """Runs one invoice with retries. Returns (ok, error_message, page)."""
+def _carton_pos(carton: dict) -> set:
+    return {p for p in carton.get("pos", []) if p}
+
+
+def _count_pos(cartons: list) -> int:
+    return len({p for c in cartons for p in _carton_pos(c)})
+
+
+def _split_cartons(cartons: list, limit: int = PO_LIMIT) -> list[list]:
+    """Split cartons into loops of <= limit unique POs.
+
+    Rules:
+      * a carton is never cut (all its POs stay with it);
+      * a PO is never in two loops: cartons that share a PO (directly or through a chain) are glued
+        into one block, and only whole blocks are packed into loops;
+      * the original order of cartons is kept inside every loop.
+    A single block with more than `limit` POs cannot be split - it becomes its own loop.
+    """
+    parent = list(range(len(cartons)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner = {}   # PO -> first carton index that has it
+    for i, c in enumerate(cartons):
+        for p in _carton_pos(c):
+            if p in owner:
+                parent[find(i)] = find(owner[p])   # same PO -> same block
+            else:
+                owner[p] = i
+
+    groups = {}
+    for i in range(len(cartons)):
+        groups.setdefault(find(i), []).append(i)
+    blocks = sorted(groups.values(), key=lambda b: b[0])   # keep original order
+
+    chunks, cur, cur_n = [], [], 0
+    for b in blocks:
+        n = len({p for i in b for p in _carton_pos(cartons[i])})   # blocks share no PO, so counts just add up
+        if cur and cur_n + n > limit:
+            chunks.append(cur)
+            cur, cur_n = [], 0
+        cur.extend(b)
+        cur_n += n
+    if cur:
+        chunks.append(cur)
+    return [[cartons[i] for i in sorted(ch)] for ch in chunks]
+
+
+def _run_part(page, base_cfg: Settings, log, cartons_file: str, first: bool):
+    """Runs one invoice (or one loop of it) with retries. Returns (ok, error_message, page)."""
     try:
         cartons = json.loads(open(cartons_file, encoding="utf-8").read())
         pos = ",".join(p for c in cartons for p in c.get("pos", []) if p)
@@ -243,6 +305,49 @@ def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool):
     done_n = len(progress.load(prog_path).get("done", []))
     summary = f"[{done_n}/{len(cartons)} cartons done] " if done_n else ""
     return False, summary + last, page
+
+
+def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool):
+    """One invoice. Up to PO_LIMIT unique POs = one loop. More than that = 2 (or more) loops,
+    each with its own Packing Plan. Returns (ok, error_message, page)."""
+    try:
+        cartons = json.loads(open(cartons_file, encoding="utf-8").read())
+    except Exception as e:  # noqa: BLE001
+        log.error(f"Attempt 1 failed: carton file {cartons_file} could not be read ({e})")
+        return False, f"carton file could not be read ({e})", page
+
+    total_pos = _count_pos(cartons)
+    if total_pos <= PO_LIMIT:
+        return _run_part(page, base_cfg, log, cartons_file, first)
+
+    chunks = _split_cartons(cartons)
+    if len(chunks) == 1:   # everything is glued together by shared POs - cannot split
+        log.warning(f"{total_pos} POs > {PO_LIMIT} but the cartons share POs and cannot be split - running as ONE loop")
+        return _run_part(page, base_cfg, log, cartons_file, first)
+
+    log.info(f"[bold yellow]{total_pos} POs > {PO_LIMIT}: invoice split into {len(chunks)} loops "
+             f"({' + '.join(str(_count_pos(c)) for c in chunks)} POs)[/bold yellow]")
+    for i, ch in enumerate(chunks, 1):
+        if _count_pos(ch) > PO_LIMIT:
+            log.warning(f"Loop {i} has {_count_pos(ch)} POs (> {PO_LIMIT}) - one carton/PO group cannot be split")
+
+    src = Path(cartons_file)
+    part_files = []
+    try:
+        for i, chunk in enumerate(chunks, 1):
+            pf = src.with_name(f"{src.stem}_part{i}{src.suffix}")
+            pf.write_text(json.dumps(chunk, ensure_ascii=False), encoding="utf-8")
+            part_files.append(pf)
+
+        for i, (pf, chunk) in enumerate(zip(part_files, chunks), 1):
+            log.info(f"[bold cyan]>> Loop {i}/{len(part_files)} ({_count_pos(chunk)} POs, {len(chunk)} carton(s))[/bold cyan]")
+            ok, err, page = _run_part(page, base_cfg, log, str(pf), first and i == 1)
+            if not ok:   # stop here: do not start the next loop after a failed one
+                return False, f"[loop {i}/{len(part_files)}] {err}", page
+        return True, "", page
+    finally:
+        for pf in part_files:
+            pf.unlink(missing_ok=True)
 
 
 def main() -> int:
