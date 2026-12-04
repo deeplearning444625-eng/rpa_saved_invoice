@@ -15,9 +15,12 @@ from steps.order_search import OrderSelectionStep, NextNextStep
 from steps.find_order import FindOrderStep
 from steps.item_packing import ItemPackingStep
 from steps.invoice_packing import InvoicePackingStep
+from steps.validate_approve import ValidateApproveStep
 
 # Errors that retrying can never fix - stop immediately.
-FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO number", "No Pkg Code", "not found in the dropdown", "No order found", "not found in the Item Packing grid", "Carton file", "No orders found", "Login failed", "has been closed", "closed")
+FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO number", "No Pkg Code", "not found in the dropdown", "No order found", "not found in the Item Packing grid", "Carton file", "No orders found", "Login failed", "has been closed", "closed",
+         # after Preview the plan already exists: a retry would create a SECOND Packing Plan, so never retry these
+         "Validate was clicked", "Approve was clicked", "Validate button", "Approve button")
 
 # Add future steps here, in order.
 # Flows: pick with --flow. "orders" is the default.
@@ -41,6 +44,8 @@ def main() -> int:
     ap.add_argument("--gw", help="Gross weight (default 0.8)")
     ap.add_argument("--plan", help="Plan/Shipment number to open (default: first plan with status New)")
     ap.add_argument("--only-pos", help="comma separated POs: tick only these rows on the Item Packing page (one carton of a multi-carton invoice)")
+    ap.add_argument("--validate-approve", action="store_true",
+                    help="invoice flow: after Preview also click Validate and then Approve in Nexus")
     ap.add_argument("--fresh", action="store_true", help="ignore saved session")
     args = ap.parse_args()
 
@@ -72,6 +77,12 @@ def main() -> int:
             return 2
         object.__setattr__(cfg, "cartons_file", args.cartons_file)
         object.__setattr__(cfg, "po_number", ",".join(all_pos))  # every PO of the invoice goes into the Order(s) box
+    steps = list(FLOWS[flow])
+    if args.validate_approve:
+        if flow != "invoice":
+            print("--validate-approve only works with the invoice flow")
+            return 2
+        steps.append(ValidateApproveStep)   # steps 7-8: Validate, then Approve
     if args.fresh and cfg.session_file.exists():
         cfg.session_file.unlink()
 
@@ -97,7 +108,7 @@ def main() -> int:
         try:
             with open_page(cfg) as page:
                 try:
-                    for step_cls in FLOWS[flow]:
+                    for step_cls in steps:
                         step = step_cls(page, cfg, log)
                         log.info(f"[bold]>> {step.name}[/bold]")
                         page = step.run() or page  # a step may switch to a new tab
