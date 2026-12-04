@@ -303,11 +303,17 @@ def render_packing_plan(other_busy: bool = False):
                               disabled=busy, key="pk_o_rerun")
         o_speed = st.checkbox("Check internet speed before Start", value=settings["speed_check"], disabled=busy,
                               key="pk_o_speed")
+        o_split = st.checkbox("If an invoice with more than 100 POs fails, re-run it as 2 loops",
+                              value=settings.get("split_on_fail", False), disabled=busy, key="pk_o_split",
+                              help="Off: every invoice runs as one loop. On: each invoice runs normally first and is kept "
+                                   "if it succeeds. Only a FAILED invoice with more than 100 POs is run again, split in "
+                                   "2 Packing Plans (a carton and its POs are never split).")
         with st.expander("More"):
             o_head = st.checkbox("Headless browser", value=settings["headless"], disabled=busy, key="pk_o_head")
         if not IS_WINDOWS:
             o_head = True                       # a server has no screen
-        new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed, rerun_failed=o_rerun)
+        new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed, rerun_failed=o_rerun,
+               split_on_fail=o_split)
         if not busy and any(bool(settings.get(k)) != v for k, v in new.items()):
             bk.save_settings(new)
         if not new["headless"]:
