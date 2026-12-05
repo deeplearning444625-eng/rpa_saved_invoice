@@ -89,6 +89,15 @@ class ValidateApproveStep(Step):
         if not self._wait_until(ready, 40000, True):
             self.log.info("Preview tab opened but it shows no Validate / Approve / Print button")
 
+    def _log_plan_number(self) -> None:
+        """Log 'PLAN_NUMBER=<n>' (read from 'Plan Ref Number' on the Preview page) - the UI writes it into the Excel."""
+        try:
+            m = re.search(r"Plan Ref Number\s*(\d{8,})", self.page_text(5000))
+            if m:
+                self.log.info(f"PLAN_NUMBER={m.group(1)}")
+        except Exception:
+            pass
+
     def _sign_if_asked(self) -> None:
         """After Approve Nexus may open the Sign pop-up. Click OK if it appears; if it does not (Approve went
         through without a signature) just carry on - nothing else to click."""
@@ -177,6 +186,7 @@ class ValidateApproveStep(Step):
         self.page.on("dialog", lambda d: (self.log.info(f"Nexus dialog: {d.message!r} - accepted"), d.accept()))
 
         self._open_preview_tab()   # plan opened on Identification / Item Packing ... -> go to Preview first
+        self._log_plan_number()
 
         if not self.pdf_only and not self._visible(self.VALIDATE + self.APPROVE):
             # a plan needs Validate, Approve or both to continue; with neither there is nothing to do -> SKIP it
