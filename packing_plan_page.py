@@ -37,7 +37,7 @@ STATUS_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ d
                "stopped": "⏹ stopped", "invalid": "⚠️ invalid"}
 
 
-# What the robot does in Infor Nexus for every invoice (steps 7-8 are the optional Validate + Approve).
+# What the Create robot does in Infor Nexus for every invoice (Validate / Approve / PDF: see the 'Validate / PDF' tab).
 PROCESS_STEPS = [
     ("1", "Applications menu", "Open **Applications** in the top bar."),
     ("2", "Orders", "Choose **Orders** (column *Sourcing*)."),
@@ -45,8 +45,6 @@ PROCESS_STEPS = [
     ("4", "Apply", "Click **Apply** to filter the list."),
     ("5", "Open the order", "Click the folder icon at the start of the order row."),
     ("6", "Open the Packing Plan", "Under *Plans & Shipments*, click the plan number (Type = Packing Plan)."),
-    ("7", "Validate", "On *Packing Plan - Preview*, click **Validate**. *(only if the option is ticked)*"),
-    ("8", "Approve", "After validation the button becomes **Approve** - click it. *(only if the option is ticked)*"),
 ]
 
 
@@ -331,21 +329,12 @@ def _render_create(other_busy: bool = False):
                                    "2 rows, e.g. SC260530 [1/2] and [2/2], each its own Packing Plan. Part 2 only "
                                    "starts after part 1 is Done (a carton and its POs are never split). Tick it "
                                    "BEFORE you queue the invoice. Invoices with 100 POs or fewer are not affected.")
-        va_ok = bool(getattr(bk, "SUPPORTS_VALIDATE_APPROVE", False))
-        o_va = st.checkbox("After Preview: Validate and Approve the Packing Plan in Nexus",
-                           value=bool(settings.get("validate_approve", False)) and va_ok, disabled=busy or not va_ok,
-                           key="pk_o_va",
-                           help="Off: the robot stops at Preview (old behaviour). On: it also clicks Validate and then "
-                                "Approve (steps 7-8 below). Approve is a final step in Nexus - try one invoice first.")
-        if not va_ok:
-            st.caption("⚠️ This option is not active yet: the engine (`rpa_packing_plan/dashboard/backend.py`) does not "
-                       "have the Validate / Approve step. Add it and set `SUPPORTS_VALIDATE_APPROVE = True`.")
         with st.expander("More"):
             o_head = st.checkbox("Headless browser", value=settings["headless"], disabled=busy, key="pk_o_head")
         if not IS_WINDOWS:
             o_head = True                       # a server has no screen
         new = dict(headless=bool(o_head), stop_on_fail=o_stop, fresh_login=o_fresh, speed_check=o_speed, rerun_failed=o_rerun,
-               split_run=o_split, validate_approve=bool(o_va))
+               split_run=o_split, validate_approve=False)   # Validate/Approve/PDF now live on the 'Validate / PDF' tab
         if not busy and any(bool(settings.get(k)) != v for k, v in new.items()):
             bk.save_settings(new)
         if not new["headless"]:
@@ -356,17 +345,12 @@ def _render_create(other_busy: bool = False):
         counts = {k: 0 for k in ("queued", "running", "done", "failed", "stopped", "invalid")}
         for j in bk.q("SELECT status FROM jobs"):
             counts[j["status"]] = counts.get(j["status"], 0) + 1
-        if new["validate_approve"]:
-            st.warning("This robot **creates, fills, Validates and APPROVES Packing Plans in Infor Nexus**. "
-                       "Approve cannot be undone from here - try one invoice first.")
-        else:
-            st.warning("This robot **creates and fills Packing Plans in Infor Nexus** (it ends each invoice with Preview). "
-                       "Try one invoice first.")
+        st.warning("This robot **creates and fills Packing Plans in Infor Nexus** (it ends each invoice with Preview). "
+                   "Try one invoice first. Validate / Approve / PDF: use the **Validate / PDF** tab.")
         with st.expander("What the robot does in Nexus (step by step)"):
             for n, title, text in PROCESS_STEPS:
-                off = n in ("7", "8") and not new["validate_approve"]
-                st.markdown(f"{'⚪' if off else '🟢'} **{n}. {title}** - {text}")
-            st.caption("Steps 1-6 always run. Steps 7-8 run only when 'Validate and Approve' is ticked in Options.")
+                st.markdown(f"🟢 **{n}. {title}** - {text}")
+            st.caption("Validate, Approve and PDF are on the 'Validate / PDF' tab.")
         if other_busy:
             st.caption("Another robot is running - wait for it to finish (they share the same Nexus account).")
         c1, c2, c3 = st.columns(3)
