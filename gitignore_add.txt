@@ -1,0 +1,7 @@
+# Booking robot (add these lines to your .gitignore)
+rpa_booking/auth_state.json
+rpa_booking/screenshots/
+rpa_booking/jobs/
+rpa_booking/pdfs/
+rpa_booking/.env
+rpa_booking/__pycache__/
