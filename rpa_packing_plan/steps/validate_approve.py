@@ -40,6 +40,8 @@ class ValidateApproveStep(Step):
 
     VALIDATE = _btn("Validate")
     APPROVE = _btn("Approve")
+    PRINT = ['button:has-text("Print / PDF")', 'a:has-text("Print / PDF")', '[role="button"]:has-text("Print / PDF")']
+    PREVIEW_TAB = ['a:text-is("Preview")', '[role="tab"]:text-is("Preview")', 'li:text-is("Preview")', 'span:text-is("Preview")']
     # "Sign" pop-up that Nexus shows after Approve ("By clicking OK, you acknowledge signing the document")
     SIGN_OK = _btn("OK") + _btn("Ok") + [
         'button:text-matches("^\\s*ok\\s*$", "i")',
@@ -69,6 +71,24 @@ class ValidateApproveStep(Step):
             self.page.wait_for_timeout(500)
             waited += 500
         return False
+
+    def _open_preview_tab(self) -> None:
+        """Some plans open on the wizard (Identification / Order Selection / Item Packing ... Preview tabs) instead of the
+        Preview page. Validate / Approve / Print-PDF only exist on Preview, so click the Preview tab first."""
+        ready = self.VALIDATE + self.APPROVE + self.PRINT
+        if self._wait_until(ready, 6000, True):
+            return                                           # already on the Preview page
+        try:
+            tab = self.first_visible(self.PREVIEW_TAB, timeout=6000)
+        except RuntimeError:
+            return                                           # no tab either - the normal "button not found" error follows
+        self.log.info("Plan opened on another tab (not Preview) - clicking the Preview tab")
+        tab.click()
+        self.page.wait_for_load_state("domcontentloaded")
+        if not self._wait_until(ready, 40000, True):
+            raise RuntimeError("Validate button not found on the Preview page - the Preview tab was opened but it shows no "
+                               "Validate / Approve (the plan is probably incomplete: cartons not packed yet).\n"
+                               f"{self.page_text(600)}")
 
     def _sign_if_asked(self) -> None:
         """After Approve Nexus may open the Sign pop-up. Click OK if it appears; if it does not (Approve went
@@ -156,6 +176,8 @@ class ValidateApproveStep(Step):
     def run(self) -> None:
         # a confirm box ("Are you sure?") may follow a click - accept it and log it
         self.page.on("dialog", lambda d: (self.log.info(f"Nexus dialog: {d.message!r} - accepted"), d.accept()))
+
+        self._open_preview_tab()   # plan opened on Identification / Item Packing ... -> go to Preview first
 
         if self.pdf_only:        # plan already validated/approved: only save the PDF
             self._save_pdf()
