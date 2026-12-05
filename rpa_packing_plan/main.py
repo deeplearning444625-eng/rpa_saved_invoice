@@ -20,7 +20,8 @@ from steps.validate_approve import ValidateApproveStep
 # Errors that retrying can never fix - stop immediately.
 FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO number", "No Pkg Code", "not found in the dropdown", "No order found", "not found in the Item Packing grid", "Carton file", "No orders found", "Login failed", "has been closed", "closed",
          # after Preview the plan already exists: a retry would create a SECOND Packing Plan, so never retry these
-         "Validate was clicked", "Approve was clicked", "Validate button", "Approve button")
+         "Validate was clicked", "Approve was clicked", "Validate button", "Approve button",
+         "PDF step failed")
 
 # Add future steps here, in order.
 # Flows: pick with --flow. "orders" is the default.
@@ -51,8 +52,16 @@ def main() -> int:
                     help="invoice flow: after Preview also click Validate and then Approve in Nexus")
     ap.add_argument("--approve", action="store_true",
                     help="validate flow: after Validate also click Approve (without it the robot stops after Validate)")
+    ap.add_argument("--pdf-dir", help="validate flow: also save the Packing Plan as PDF into this folder")
+    ap.add_argument("--invoice", default="", help="validate flow: file name (invoice no.) for the PDF")
+    ap.add_argument("--pdf-only", action="store_true",
+                    help="validate flow: skip Validate/Approve, only save the PDF (plan already validated/approved)")
     ap.add_argument("--fresh", action="store_true", help="ignore saved session")
     args = ap.parse_args()
+
+    if args.pdf_only and not args.pdf_dir:
+        print("--pdf-only needs --pdf-dir")
+        return 2
 
     cfg = Settings.load()
     if args.headless:
@@ -83,6 +92,10 @@ def main() -> int:
         object.__setattr__(cfg, "cartons_file", args.cartons_file)
         object.__setattr__(cfg, "po_number", ",".join(all_pos))  # every PO of the invoice goes into the Order(s) box
     ValidateApproveStep.approve = bool(args.approve) if flow == "validate" else True   # validate flow: Approve is optional
+    if flow == "validate":
+        ValidateApproveStep.pdf_dir = args.pdf_dir
+        ValidateApproveStep.pdf_name = args.invoice
+        ValidateApproveStep.pdf_only = bool(args.pdf_only)
     steps = list(FLOWS[flow])
     if args.validate_approve:
         if flow != "invoice":
