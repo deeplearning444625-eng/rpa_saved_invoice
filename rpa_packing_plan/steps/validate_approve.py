@@ -40,6 +40,13 @@ class ValidateApproveStep(Step):
 
     VALIDATE = _btn("Validate")
     APPROVE = _btn("Approve")
+    # "Sign" pop-up that Nexus shows after Approve ("By clicking OK, you acknowledge signing the document")
+    SIGN_OK = _btn("OK") + _btn("Ok") + [
+        'button:text-matches("^\\s*ok\\s*$", "i")',
+        'a:text-matches("^\\s*ok\\s*$", "i")',
+        'input[type="button"][value="OK" i]',
+        'input[type="submit"][value="OK" i]',
+    ]
 
     def _visible(self, selectors: list[str]) -> bool:
         for frame in self.page.frames:
@@ -62,6 +69,27 @@ class ValidateApproveStep(Step):
             self.page.wait_for_timeout(500)
             waited += 500
         return False
+
+    def _sign_if_asked(self) -> None:
+        """After Approve Nexus may open the Sign pop-up. Click OK if it appears; if it does not (Approve went
+        through without a signature) just carry on - nothing else to click."""
+        waited = 0
+        while waited < 15000:
+            self.ensure_active()
+            if self._visible(self.SIGN_OK):
+                break
+            if not self._visible(self.APPROVE):          # Approve already gone -> no signature needed
+                self.log.info("No Sign pop-up - Approve needed no signature")
+                return
+            self.page.wait_for_timeout(300)
+            waited += 300
+        else:
+            self.log.info("No Sign pop-up appeared - continuing")
+            return
+        ok = self.first_visible(self.SIGN_OK, timeout=5000)
+        self.log.info("Sign pop-up: clicking OK")
+        ok.click()
+        self.page.wait_for_load_state("domcontentloaded")
 
     # ---- 9. Print / PDF > Print This Page > PDF file ---------------------
     def _save_pdf(self) -> None:
@@ -164,6 +192,7 @@ class ValidateApproveStep(Step):
             self.log.info("Step 8: clicking Approve")
             btn.click()
             self.page.wait_for_load_state("domcontentloaded")
+            self._sign_if_asked()                        # Sign pop-up -> OK (skipped when there is none)
             if not self._wait_until(self.APPROVE, 60000, False):
                 raise RuntimeError("Approve was clicked but the button is still there - the plan was NOT approved.\n"
                                    f"{self.page_text(600)}")
