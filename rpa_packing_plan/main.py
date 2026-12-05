@@ -54,6 +54,9 @@ def main() -> int:
                     help="validate flow: after Validate also click Approve (without it the robot stops after Validate)")
     ap.add_argument("--pdf-dir", help="validate flow: also save the Packing Plan as PDF into this folder")
     ap.add_argument("--invoice", default="", help="validate flow: file name (invoice no.) for the PDF")
+    ap.add_argument("--combine-name", default="Packing_Plans_COMBINED",
+                    help="validate flow: name of the ONE combined PDF kept in --pdf-dir next to the single PDFs "
+                         "(rebuilt after every saved PDF; empty string = do not build it)")
     ap.add_argument("--pdf-only", action="store_true",
                     help="validate flow: skip Validate/Approve, only save the PDF (plan already validated/approved)")
     ap.add_argument("--fresh", action="store_true", help="ignore saved session")
@@ -98,6 +101,7 @@ def main() -> int:
         ValidateApproveStep.pdf_dir = args.pdf_dir
         ValidateApproveStep.pdf_name = args.invoice
         ValidateApproveStep.pdf_only = bool(args.pdf_only)
+        ValidateApproveStep.combine_name = args.combine_name
     steps = list(FLOWS[flow])
     if args.validate_approve:
         if flow != "invoice":
