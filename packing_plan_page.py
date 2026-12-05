@@ -688,9 +688,12 @@ def _patch_plan_cells(xml: str, col: str, targets: dict[int, str], hrow: int = 1
     return xml
 
 
-def _xlsx_write_plans(raw: bytes, plans: dict[str, str]):
+def _xlsx_write_plans(raw: bytes, plans: dict[str, str], split_plans: dict[str, list] | None = None):
     """Write each invoice's Nexus plan number into the 'PACKING PLAN' column of the buyer's Excel, on every row of that
     invoice (including the blank separator rows between its cartons, like the sheet already does).
+    split_plans = {invoice: [(plan_no, {po, ...}), ...]} is for invoices that were created as 2 Packing Plans (Split
+    run): each plan number is written only on the rows of the POs that are in THAT plan (the blank separator rows
+    between cartons follow the carton above them).
     Returns (new_xlsx_bytes, report_rows, error)."""
     import zipfile
     try:
@@ -702,13 +705,14 @@ def _xlsx_write_plans(raw: bytes, plans: dict[str, str]):
         for n, row in enumerate(ws.iter_rows(min_row=1, max_row=15, values_only=True), start=1):
             names = [_norm(c) for c in row]
             if "invno" in names and "ponumber" in names:
-                hit = (si, ws, n, names.index("invno") + 1, names.index("packingplan") + 1 if "packingplan" in names else 0)
+                hit = (si, ws, n, names.index("invno") + 1, names.index("packingplan") + 1 if "packingplan" in names else 0,
+                       names.index("ponumber") + 1)
                 break
         if hit:
             break
     if not hit:
         return b"", [], "No header row with 'Inv No.' and 'PO Number' found."
-    si, ws, hrow, c_inv, c_plan = hit
+    si, ws, hrow, c_inv, c_plan, c_po = hit
     if not c_plan:
         return b"", [], "The sheet has no 'PACKING PLAN' column."
     blocks: dict[str, list[int]] = {}
@@ -732,6 +736,30 @@ def _xlsx_write_plans(raw: bytes, plans: dict[str, str]):
         if old == {plan}:
             note = "already there"
         report.append({"invoice": inv, "plan": plan, "rows": len(rows), "note": note})
+    for inv, parts in (split_plans or {}).items():                # invoice created as 2 Packing Plans
+        if inv not in blocks:
+            report.append({"invoice": inv, "plan": " / ".join(p_ for p_, _ in parts), "rows": 0,
+                           "note": "invoice not found in the Excel"})
+            continue
+        a, b = blocks[inv]
+        rows = [r for r in range(a, b + 1) if not _cell(ws.cell(r, c_inv).value) or _cell(ws.cell(r, c_inv).value) == inv]
+        cnt = {p_: 0 for p_, _ in parts}
+        cur, unmatched = None, 0
+        for r in rows:
+            po = _cell(ws.cell(r, c_po).value)
+            if po:
+                cur = next((p_ for p_, pset in parts if po in pset), None)
+                if cur is None:
+                    unmatched += 1
+            if cur:                                           # blank separator rows follow the carton above
+                targets[r] = cur
+                cnt[cur] += 1
+        for p_, _ in parts:
+            report.append({"invoice": f"{inv} [{[x for x, _ in parts].index(p_) + 1}/{len(parts)}]", "plan": p_,
+                           "rows": cnt[p_], "note": "written" if cnt[p_] else "no row of this plan found in the Excel"})
+        if unmatched:
+            report.append({"invoice": inv, "plan": "", "rows": unmatched,
+                           "note": f"{unmatched} PO row(s) are in none of the 2 plans - left empty"})
     if not targets:
         return b"", report, "None of the invoices was found in the Excel."
     zin = zipfile.ZipFile(io.BytesIO(raw))
@@ -754,6 +782,7 @@ def _xlsx_write_plans(raw: bytes, plans: dict[str, str]):
             zout.writestr(item, data)
     return out.getvalue(), report, ""
 
+SPLIT_PO_LIMIT = 100        # Create tab "Split run": an invoice with MORE than this many POs becomes 2 Packing Plans
 HISTORY_FILE = PK_DIR / "validate_history.json"
 _HIST_LOCK = threading.Lock()
 
@@ -780,12 +809,22 @@ def _plan_from_log(bk, invoice: str) -> str:
         return ""
 
 
-def _hist_add(invoice: str, status: str, mode: str, plan: str = "") -> None:
+def _pos_from_log(bk, invoice: str) -> list:
+    """POs that are inside the Packing Plan the robot opened (PLAN_POS=... in its log)."""
+    try:
+        lt = (bk.JOB_LOGS / f"validate_{_safe(invoice)}.log").read_text("utf-8", errors="replace")
+        pm = re.findall(r"PLAN_POS=([0-9,]+)", lt)
+        return [x for x in pm[-1].split(",") if x] if pm else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _hist_add(invoice: str, status: str, mode: str, plan: str = "", pos: list | None = None) -> None:
     """Remember that an invoice was run (so the UI can ask before running it again) and its Packing Plan number."""
     import json
     with _HIST_LOCK:
         h = _hist_load()
-        h[invoice] = {"when": datetime.now().strftime("%Y-%m-%d %H:%M"), "status": status, "mode": mode, "plan": plan}
+        h[invoice] = {"when": datetime.now().strftime("%Y-%m-%d %H:%M"), "status": status, "mode": mode, "plan": plan, "pos": list(pos or [])}
         try:
             HISTORY_FILE.write_text(json.dumps(h, ensure_ascii=False, indent=1), "utf-8")
         except Exception:  # noqa: BLE001
@@ -796,12 +835,13 @@ def _last_run(bk, invoice: str) -> dict | None:
     """Earlier successful run of this invoice: from the history file, else from an old robot log that finished OK."""
     h = _hist_load().get(invoice)
     if h and h.get("status") == "done":
-        return dict(h, plan=h.get("plan") or _plan_from_log(bk, invoice))
+        return dict(h, plan=h.get("plan") or _plan_from_log(bk, invoice), pos=h.get("pos") or _pos_from_log(bk, invoice))
     lp = bk.JOB_LOGS / f"validate_{_safe(invoice)}.log"
     try:
         if lp.exists() and "All steps completed" in lp.read_text("utf-8", errors="replace"):
             return {"when": datetime.fromtimestamp(lp.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
-                    "status": "done", "mode": "earlier run", "plan": _plan_from_log(bk, invoice)}
+                    "status": "done", "mode": "earlier run", "plan": _plan_from_log(bk, invoice),
+                    "pos": _pos_from_log(bk, invoice)}
     except Exception:  # noqa: BLE001
         pass
     return None
@@ -861,7 +901,7 @@ class _ValRunner:
                 if headless:
                     cmd.append("--headless")
                 if pdf_dir:
-                    cmd += ["--pdf-dir", pdf_dir, "--invoice", it["invoice"]]
+                    cmd += ["--pdf-dir", pdf_dir, "--invoice", it.get("pdf_name") or it["invoice"]]
                 if pdf_only:
                     cmd.append("--pdf-only")
                 log_path = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', it['invoice'])}.log"
@@ -889,6 +929,9 @@ class _ValRunner:
                     pm = re.findall(r"PLAN_NUMBER=(\d{8,})", lt) or re.findall(r"Plan/Shipment:\s*(\d{8,})", lt)
                     if pm:
                         self._set(it, plan_no=pm[-1])
+                    pp = re.findall(r"PLAN_POS=([0-9,]+)", lt)
+                    if pp:
+                        self._set(it, plan_pos=[x for x in pp[-1].split(",") if x])
                 except Exception:  # noqa: BLE001
                     pass
                 if self.stop_flag and rc != 0:
@@ -903,7 +946,7 @@ class _ValRunner:
                         if pdf_dir:
                             msg += " + PDF"
                     self._set(it, status="done", seconds=secs, message=msg)
-                    _hist_add(it["invoice"], "done", msg, it.get("plan_no", ""))
+                    _hist_add(it["invoice"], "done", msg, it.get("plan_no", ""), it.get("plan_pos"))
                 else:
                     self._set(it, status="failed", seconds=secs, message=(last_err or "See the log")[-300:])
         finally:
@@ -914,7 +957,7 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
-_VAL_RUNNER_VERSION = 5   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+_VAL_RUNNER_VERSION = 6   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
 
 
 @st.cache_resource
@@ -1049,20 +1092,43 @@ def _render_validate(other_busy: bool = False):
         st.warning(w_)
 
     items: list[dict] = []
+    split_on = False
     if st.session_state.get("pk_v_err"):
         st.error(st.session_state["pk_v_err"])
     elif st.session_state.get("pk_v_rows"):
         rows = st.session_state["pk_v_rows"]
+        big = [r for r in rows if len(r["pos"]) > SPLIT_PO_LIMIT]
+        if big:
+            split_on = st.checkbox(
+                f"Split run was used: invoices with more than {SPLIT_PO_LIMIT} POs have 2 Packing Plans - validate both "
+                f"({len(big)} invoice(s) here)", value=bool(bk.load_settings().get("split_run", False)),
+                disabled=running, key="pk_v_split",
+                help="The Create tab's 'Split run' makes 2 Packing Plans for an invoice with more than 100 POs "
+                     "(SC260530 [1/2] and [2/2]). Each plan holds different POs, so one PO search cannot reach both: "
+                     "the robot searches the FIRST PO of the invoice for part 1 and the LAST PO for part 2 (part 2 "
+                     "holds the later cartons). Each part is validated, approved and saved as its own PDF "
+                     "(<invoice>_1of2.pdf, <invoice>_2of2.pdf). Off: one PO per invoice, as before.")
+        entries: list[dict] = []
+        for r in rows:
+            if split_on and len(r["pos"]) > SPLIT_PO_LIMIT:
+                for k, po in ((1, r["pos"][0]), (2, r["pos"][-1])):
+                    entries.append(dict(label=f"{r['invoice']} [{k}/2]", base=r["invoice"], pdf=f"{r['invoice']}_{k}of2",
+                                        file=r["file"], npo=len(r["pos"]), po=po, plan=""))   # plan: open the one with status New
+            else:
+                entries.append(dict(label=r["invoice"], base=r["invoice"], pdf=r["invoice"], file=r["file"],
+                                    npo=len(r["pos"]), po=r["pos"][0], plan=r["plan"]))
+        meta = {e["label"]: e for e in entries}
         n_files = len({r["file"] for r in rows})
-        st.success(f"{len(rows)} invoice(s) found in {n_files} file(s). The first PO of each invoice is used - change it in the table if you "
+        st.success(f"{len(rows)} invoice(s) found in {n_files} file(s)" +
+                   (f" - {len(entries)} Packing Plan(s) to validate (split invoices count twice)" if split_on else "") +
+                   ". The first PO of each invoice is used - change it in the table if you "
                    "want another one. Leave 'plan' empty to open the first plan with status New.")
         def _ran_txt(inv):
             lr = _last_run(bk, inv)
             return (f"✅ {lr['when']} ({lr['mode']})" + (f" · plan {lr['plan']}" if lr.get("plan") else "")) if lr else ""
-        df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "file": r["file"], "already run": _ran_txt(r["invoice"]),
-                            "POs": len(r["pos"]), "PO to search": r["pos"][0],
-                            "plan": r["plan"]} for r in rows])
-        ed = st.data_editor(df, hide_index=True, use_container_width=True, key="pk_v_ed",
+        df = pd.DataFrame([{"run": True, "invoice": e["label"], "file": e["file"], "already run": _ran_txt(e["label"]),
+                            "POs": e["npo"], "PO to search": e["po"], "plan": e["plan"]} for e in entries])
+        ed = st.data_editor(df, hide_index=True, use_container_width=True, key=f"pk_v_ed_{int(split_on)}",
                             disabled=["invoice", "file", "already run", "POs"] if not running else list(df.columns),
                             column_config={"run": st.column_config.CheckboxColumn("run"),
                                            "PO to search": st.column_config.TextColumn("PO to search"),
@@ -1070,7 +1136,9 @@ def _render_validate(other_busy: bool = False):
         for _, r in ed.iterrows():
             po = _cell(r["PO to search"])
             if r["run"] and po:
-                items.append({"invoice": _cell(r["invoice"]), "po": po, "plan": _cell(r["plan"])})
+                e = meta.get(_cell(r["invoice"]), {})
+                items.append({"invoice": _cell(r["invoice"]), "po": po, "plan": _cell(r["plan"]),
+                              "base": e.get("base", _cell(r["invoice"])), "pdf_name": e.get("pdf", _cell(r["invoice"]))})
 
     pdf_only = st.checkbox("Only save PDF (plan is already validated / approved)", value=False, disabled=running,
                            key="pk_v_pdfonly", help="Skips Validate and Approve - just Print / PDF > Print This Page > PDF.")
@@ -1140,13 +1208,23 @@ def _render_validate(other_busy: bool = False):
                                     "status": VAL_ICON.get(i["status"], i["status"]), "seconds": i["seconds"],
                                     "message": i["message"]} for i in view]),
                      hide_index=True, use_container_width=True)
+        _pn: dict[str, set] = {}
+        for i in view:
+            if i.get("base") and i["base"] != i["invoice"] and i["status"] == "done" and i.get("plan_no"):
+                _pn.setdefault(i["base"], set()).add(i["plan_no"])
+        _cnt = {i["base"] for i in view if i.get("base") and i["base"] != i["invoice"]}
+        for bi in sorted(_cnt):
+            if len(_pn.get(bi, set())) == 1 and sum(1 for i in view if i.get("base") == bi and i["status"] == "done") == 2:
+                st.warning(f"{bi}: part 1 and part 2 opened the SAME Packing Plan ({next(iter(_pn[bi]))}) - this invoice was "
+                           "probably not split in Create (or the split is not by the first / last PO). Untick the split "
+                           "box above, or change 'PO to search' for part 2 in the table.")
         pick = st.selectbox("Log of", [i["invoice"] for i in view], key="pk_v_pick")
         lp = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', pick)}.log"
         st.code("\n".join(lp.read_text("utf-8", errors="replace").splitlines()[-60:]) if lp.exists() else "(no log yet)",
                 language="text")
     if view and not running and st.session_state.get("pk_v_pdfdir") and Path(st.session_state["pk_v_pdfdir"]).is_dir():
         import zipfile
-        done = {re.sub(r"[^A-Za-z0-9_.-]", "_", i["invoice"]) for i in view if i["status"] == "done"}
+        done = {_safe(i.get("pdf_name") or i["invoice"]) for i in view if i["status"] == "done"}
         files = [f for f in Path(st.session_state["pk_v_pdfdir"]).glob("*.pdf")
                  if f.stem in done or f.stem == "Packing_Plans_COMBINED"]
         if files:
@@ -1159,21 +1237,41 @@ def _render_validate(other_busy: bool = False):
     files_xl: dict = st.session_state.get("pk_v_files") or {}
     rows_xl = st.session_state.get("pk_v_rows") or []
     plans: dict[str, str] = {}
+    split_plans: dict[str, list] = {}                      # base invoice -> [(plan no, {POs in that plan}), ...]
+    _parts: dict[str, dict] = {}                           # base invoice -> {part label: (plan no, {POs})}
     if files_xl:
         for r_ in rows_xl:
+            if split_on and len(r_["pos"]) > SPLIT_PO_LIMIT:
+                for k_ in (1, 2):
+                    lab_ = f"{r_['invoice']} [{k_}/2]"
+                    lr_ = _last_run(bk, lab_)
+                    if lr_ and lr_.get("plan") and lr_.get("pos"):
+                        _parts.setdefault(r_["invoice"], {})[lab_] = (lr_["plan"], set(lr_["pos"]))
+                continue
             lr_ = _last_run(bk, r_["invoice"])
             if lr_ and lr_.get("plan"):
                 plans[r_["invoice"]] = lr_["plan"]
-    plans.update({i["invoice"]: i["plan_no"] for i in view if i["status"] == "done" and i.get("plan_no")})
-    if files_xl and plans and not running:
-        ck = (st.session_state.get("pk_v_key"), tuple(sorted(plans.items())))
+    for i in view:
+        if i["status"] != "done" or not i.get("plan_no"):
+            continue
+        if i.get("base") and i["base"] != i["invoice"]:                 # one part of a split invoice
+            if i.get("plan_pos"):
+                _parts.setdefault(i["base"], {})[i["invoice"]] = (i["plan_no"], set(i["plan_pos"]))   # this run wins
+        else:
+            plans[i["invoice"]] = i["plan_no"]
+    for base_, pd_ in _parts.items():
+        split_plans[base_] = [pd_[k] for k in sorted(pd_)]
+    if files_xl and (plans or split_plans) and not running:
+        ck = (st.session_state.get("pk_v_key"), tuple(sorted(plans.items())),
+              str(sorted((b_, sorted((p_, tuple(sorted(st_))) for p_, st_ in v_)) for b_, v_ in split_plans.items())))
         if st.session_state.get("pk_v_xl_key") != ck:
             file_of = {r_["invoice"]: r_["file"] for r_ in rows_xl}
             res = {}
             for fname, raw_ in files_xl.items():                   # each uploaded Excel gets its OWN plan numbers
                 fp = {inv: pn for inv, pn in plans.items() if file_of.get(inv) == fname}
-                if fp:
-                    res[fname] = _xlsx_write_plans(raw_, fp)
+                sp = {b_: v_ for b_, v_ in split_plans.items() if file_of.get(b_) == fname}
+                if fp or sp:
+                    res[fname] = _xlsx_write_plans(raw_, fp, sp)
             st.session_state.update(pk_v_xl_key=ck, pk_v_xl=res)
         res = st.session_state.get("pk_v_xl") or {}
         if res:
