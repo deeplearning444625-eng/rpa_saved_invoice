@@ -99,12 +99,34 @@ class ValidateApproveStep(Step):
         if not self._wait_until(ready, 40000, True):
             self.log.info("Preview tab opened but it shows no Validate / Approve / Print button")
 
+    def _plan_text_all(self) -> str:
+        """Visible text of the page and all its frames (the PO Summary can be in a frame)."""
+        parts = []
+        for fr in self.page.frames:
+            try:
+                parts.append(fr.inner_text("body", timeout=5000))
+            except Exception:
+                continue
+        return "\n".join(parts)
+
     def _log_plan_number(self) -> None:
-        """Log 'PLAN_NUMBER=<n>' (read from 'Plan Ref Number' on the Preview page) - the UI writes it into the Excel."""
+        """Log 'PLAN_NUMBER=<n>' (read from 'Plan Ref Number' on the Preview page) - the UI writes it into the Excel.
+        Also log 'PLAN_POS=<po>,<po>,...' = the POs inside THIS plan (PO Summary table). An invoice with more than 100 POs
+        is created as 2 plans (Split run); the UI uses PLAN_POS to write each plan number only on its own PO rows."""
         try:
             m = re.search(r"Plan Ref Number\s*(\d{8,})", self.page_text(5000))
             if m:
                 self.log.info(f"PLAN_NUMBER={m.group(1)}")
+        except Exception:
+            pass
+        try:
+            txt = self._plan_text_all()
+            a = txt.find("PO Summary")
+            b = txt.find("Package Detail", a if a >= 0 else 0)
+            section = txt[a:b] if a >= 0 and b > a else txt
+            pos = list(dict.fromkeys(re.findall(r"(?m)^\s*(\d{10})\b", section)))
+            if pos:
+                self.log.info("PLAN_POS=" + ",".join(pos))
         except Exception:
             pass
 
