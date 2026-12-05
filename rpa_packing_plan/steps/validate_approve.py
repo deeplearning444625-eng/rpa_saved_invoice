@@ -37,6 +37,7 @@ class ValidateApproveStep(Step):
     pdf_dir = None     # main.py: folder -> also save the Packing Plan as PDF
     pdf_name = ""      # main.py: file name (invoice no.)
     pdf_only = False   # main.py: True -> skip Validate/Approve, only save the PDF
+    skipped = False    # set True when the plan has neither Validate nor Approve (main.py then exits with code 3)
 
     VALIDATE = _btn("Validate")
     APPROVE = _btn("Approve")
@@ -86,9 +87,7 @@ class ValidateApproveStep(Step):
         tab.click()
         self.page.wait_for_load_state("domcontentloaded")
         if not self._wait_until(ready, 40000, True):
-            raise RuntimeError("Validate button not found on the Preview page - the Preview tab was opened but it shows no "
-                               "Validate / Approve (the plan is probably incomplete: cartons not packed yet).\n"
-                               f"{self.page_text(600)}")
+            self.log.info("Preview tab opened but it shows no Validate / Approve / Print button")
 
     def _sign_if_asked(self) -> None:
         """After Approve Nexus may open the Sign pop-up. Click OK if it appears; if it does not (Approve went
@@ -178,6 +177,13 @@ class ValidateApproveStep(Step):
         self.page.on("dialog", lambda d: (self.log.info(f"Nexus dialog: {d.message!r} - accepted"), d.accept()))
 
         self._open_preview_tab()   # plan opened on Identification / Item Packing ... -> go to Preview first
+
+        if not self.pdf_only and not self._visible(self.VALIDATE + self.APPROVE):
+            # a plan needs Validate, Approve or both to continue; with neither there is nothing to do -> SKIP it
+            type(self).skipped = True
+            self.log.info("SKIPPED: no Validate and no Approve button on this plan (already approved, or not ready) - "
+                          f"nothing done.\n{self.page_text(300)}")
+            return
 
         if self.pdf_only:        # plan already validated/approved: only save the PDF
             self._save_pdf()
