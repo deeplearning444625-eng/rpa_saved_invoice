@@ -681,14 +681,17 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
+_VAL_RUNNER_VERSION = 2   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+
+
 @st.cache_resource
-def _val_runner_cached() -> _ValRunner:
+def _val_runner_cached(version: int) -> _ValRunner:
     return _ValRunner()
 
 
 def _val_runner() -> _ValRunner:
     global _VAL_RUNNER
-    _VAL_RUNNER = _val_runner_cached()
+    _VAL_RUNNER = _val_runner_cached(_VAL_RUNNER_VERSION)
     return _VAL_RUNNER
 
 
