@@ -141,6 +141,9 @@ def main() -> int:
                     except Exception:
                         log.error("Could not take a screenshot (the browser window was closed?)")
                     raise
+            if flow == "validate" and ValidateApproveStep.skipped:
+                log.info("[bold yellow]Skipped - no Validate / Approve button on the plan[/bold yellow]")
+                return 3          # 3 = skipped (not a failure)
             log.info("[bold green]All steps completed[/bold green]")
             return 0
         except Exception as e:
