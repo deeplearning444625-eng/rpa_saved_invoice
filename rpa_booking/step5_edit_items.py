@@ -463,7 +463,7 @@ def _fetch_in_page(pg, url: str):
     return d["status"], d["ct"], base64.b64decode(d["b64"])
 
 
-def _grab_pdf(page, context, popups, responses, downloads, dest, timeout_s: int) -> bool:
+def _grab_pdf(page, context, popups, responses, downloads, dest, timeout_s: int, seen=()) -> bool:
     """Step 3: get the PDF bytes of the new Chrome window. Tries, in a loop: a download event, the network
     response of the window, fetch() of its URL from the booking page / from the window, and a plain request.
     What went wrong is printed (once per reason) so a failure can be diagnosed."""
@@ -482,8 +482,27 @@ def _grab_pdf(page, context, popups, responses, downloads, dest, timeout_s: int)
         note(f"{how}: not a PDF (starts with {body[:12]!r})")
         return False
 
+    tried_urls = set()
     end = time.time() + timeout_s
     while time.time() < end:
+        for pg in context.pages:                       # a window the 'page' event missed
+            if pg is not page and pg not in popups:
+                popups.append(pg)
+        urls = list(seen)
+        if re.search(r"/dyncon/|PlatformTemplateProducer", page.url or ""):     # opened in the SAME tab
+            urls.append(page.url)
+        for url in urls:                               # PDF-looking requests seen after the click
+            if url in tried_urls:
+                continue
+            tried_urls.add(url)
+            note(f"PDF request seen: {url[:110]}")
+            try:
+                status, ct, body = _fetch_in_page(page, url)
+                note(f"fetch of that request: HTTP {status}, {ct}")
+                if ok(body, "fetch of the PDF request"):
+                    return True
+            except PWError as e:
+                note(f"fetch of that request failed: {str(e)[:80]}")
         if downloads:
             try:
                 downloads[0].save_as(str(dest))
@@ -523,15 +542,29 @@ def _grab_pdf(page, context, popups, responses, downloads, dest, timeout_s: int)
     return False
 
 
+def _wait_sign(page, context, popups, downloads, responses, seen, secs) -> bool:
+    """Wait up to `secs` for ANY sign that the click did something: new window, download, PDF response / request."""
+    end = time.time() + secs
+    while time.time() < end:
+        for pg in context.pages:
+            if pg is not page and pg not in popups:
+                popups.append(pg)
+        if popups or downloads or responses or seen:
+            return True
+        page.wait_for_timeout(200)
+    return False
+
+
 def save_booking_pdf(page, dest_dir, name: str, timeout_s: int = 60, item_pattern: str = ""):
     """'...' -> hover 'View PDF' -> click the sub-menu entry -> save the PDF opened in the new window as
-    <dest_dir>/<name>.pdf. Returns the file path or None (screenshot + the sub-menu entries are printed)."""
+    <dest_dir>/<n>.pdf. Returns the file path or None (screenshot + the sub-menu entries are printed).
+    The sub-menu entry is clicked in up to 3 different ways; the next way is tried when nothing opens."""
     from pathlib import Path
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".pdf")
     context = page.context
-    downloads, popups, responses = [], [], []
+    downloads, popups, responses, seen = [], [], [], []
 
     def on_resp(r):
         try:
@@ -540,6 +573,10 @@ def save_booking_pdf(page, dest_dir, name: str, timeout_s: int = 60, item_patter
         except PWError:
             pass
 
+    def on_req(r):
+        if re.search(r"/dyncon/|PlatformTemplateProducer|\.pdf(\?|$)", r.url, re.I):
+            seen.append(r.url)
+
     def on_pg(p):
         popups.append(p)
         p.on("download", on_dl)                        # a download started by the new window
@@ -547,45 +584,93 @@ def save_booking_pdf(page, dest_dir, name: str, timeout_s: int = 60, item_patter
     def on_dl(d):
         downloads.append(d)
 
-    context.on("page", on_pg)
-    context.on("response", on_resp)
-    page.on("download", on_dl)
-    try:
+    def open_menu_and_pick():
+        """Steps 1-2: '...' -> hover 'View PDF' -> (view element, chosen sub-menu entry) or None."""
         view = _open_view_pdf(page)                                    # 1. click "..."
         if view is None:
             print("'View PDF' not found after clicking the '...' button")
-        else:
-            before = _leaves(page)
-            view.hover()                                               # 2. hover "View PDF"
-            end = time.time() + PDF_STEP_WAIT_MS / 1000                # wait loading / sub-menu, max 600 ms
-            while True:
-                _step_wait(page, 100)
-                items = [(k, v) for k, v in _leaves(page).items()
-                         if k not in before and not VIEW_PDF_RE.match(k[1])]
-                if items or time.time() >= end:
-                    break
-                page.wait_for_timeout(100)
-            items.sort(key=lambda t: (t[1]["y"], t[1]["x"]))
-            print("View PDF sub-menu:", [k[1] for k, _ in items])
-            pick = _pick_item(items, item_pattern)
-            if pick is None:
-                print("No sub-menu entry matches" + (f" --pdf-item '{item_pattern}'" if item_pattern else ""))
-            else:
-                print(f"Choosing sub-menu entry: {pick[0][1]}")
-                del downloads[:], popups[:], responses[:]
-                if _click_leaf(page, pick[0], pick[1]):
-                    _step_wait(page)                                   # wait loading after the click
-                    if _grab_pdf(page, context, popups, responses, downloads, dest, timeout_s):   # 3. save
-                        print("Booking PDF saved:", dest)
-                        for pg in popups:                              # close the Chrome PDF window
-                            try:
-                                pg.close()
-                            except PWError:
-                                pass
-                        return str(dest)
-                    print("The PDF window opened but no PDF bytes could be read from it")
+            return None
+        before = _leaves(page)
+        view.hover()                                                   # 2. hover "View PDF"
+        end = time.time() + PDF_STEP_WAIT_MS / 1000                    # wait loading / sub-menu, max 600 ms
+        while True:
+            _step_wait(page, 100)
+            items = [(k, v) for k, v in _leaves(page).items()
+                     if k not in before and not VIEW_PDF_RE.match(k[1])]
+            if items or time.time() >= end:
+                break
+            page.wait_for_timeout(100)
+        items.sort(key=lambda t: (t[1]["y"], t[1]["x"]))
+        print("View PDF sub-menu:", [k[1] for k, _ in items])
+        pick = _pick_item(items, item_pattern)
+        if pick is None:
+            print("No sub-menu entry matches" + (f" --pdf-item '{item_pattern}'" if item_pattern else ""))
+            return None
+        return view, pick
+
+    def click_js(view, pick):                          # method 1: the element drawn at the entry's centre
+        return _click_leaf(page, pick[0], pick[1])
+
+    def click_mouse(view, pick):                       # method 2: real mouse, moved from 'View PDF' to the entry in steps
+        if pick[0][0] != 0:                            # entry is inside an iframe: coordinates would be wrong
+            return False
+        r, vb = pick[1], view.bounding_box()
+        if not vb:
+            return False
+        page.mouse.move(vb["x"] + vb["width"] / 2, vb["y"] + vb["height"] / 2)
+        page.mouse.move(r["x"] + r["w"] / 2, r["y"] + r["h"] / 2, steps=12)
+        page.wait_for_timeout(300)
+        page.mouse.down()
+        page.mouse.up()
+        return True
+
+    def click_text(view, pick):                        # method 3: Playwright click on the entry text (force)
+        el = s2.first_visible(page, lambda f: f.get_by_text(pick[0][1], exact=True), timeout=2_000)
+        if el is None:
+            return False
+        el.click(force=True)
+        return True
+
+    methods = [("element at the entry", click_js), ("real mouse move", click_mouse), ("forced text click", click_text)]
+    context.on("page", on_pg)
+    context.on("response", on_resp)
+    context.on("request", on_req)
+    page.on("download", on_dl)
+    try:
+        for n, (label, click) in enumerate(methods, 1):
+            got = open_menu_and_pick()
+            if got is None:
+                break
+            view, pick = got
+            print(f"Choosing sub-menu entry: {pick[0][1]}  (click method {n}/{len(methods)}: {label})")
+            del downloads[:], popups[:], responses[:], seen[:]
+            try:
+                clicked = click(view, pick)
+            except PWError as e:
+                print(f"  click failed: {str(e)[:100]}")
+                clicked = False
+            if not clicked:
+                page.keyboard.press("Escape")
+                continue
+            _step_wait(page)                                           # wait loading after the click
+            last = n == len(methods)
+            if _wait_sign(page, context, popups, downloads, responses, seen, timeout_s if last else 8):
+                if _grab_pdf(page, context, popups, responses, downloads, dest, timeout_s, seen):   # 3. save
+                    print("Booking PDF saved:", dest)
+                    for pg in popups:                                  # close the Chrome PDF window
+                        try:
+                            pg.close()
+                        except PWError:
+                            pass
+                    return str(dest)
+                print(f"Something started after the click (windows: {len(popups)}, downloads: {len(downloads)}, "
+                      f"PDF requests: {len(seen)}) but no PDF bytes could be read - see the 'PDF read' lines")
+                break
+            print(f"Nothing happened after click method {n}: no new window, download or PDF request")
+            page.keyboard.press("Escape")
     finally:
-        for obj, ev, fn in ((context, "page", on_pg), (context, "response", on_resp), (page, "download", on_dl)):
+        for obj, ev, fn in ((context, "page", on_pg), (context, "response", on_resp),
+                            (context, "request", on_req), (page, "download", on_dl)):
             try:
                 obj.remove_listener(ev, fn)
             except Exception:
