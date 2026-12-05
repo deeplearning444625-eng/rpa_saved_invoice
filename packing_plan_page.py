@@ -594,13 +594,13 @@ class _ValRunner:
         self.stop_flag = False
         self.proc = None
 
-    def start(self, bk, items: list[dict], approve: bool, headless: bool):
+    def start(self, bk, items: list[dict], approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False):
         with self.lock:
             if self.running:
                 return
             self.items = [dict(i, status="queued", message="", seconds="") for i in items]
             self.running, self.stop_flag = True, False
-        threading.Thread(target=self._loop, args=(bk, approve, headless), daemon=True).start()
+        threading.Thread(target=self._loop, args=(bk, approve, headless, pdf_dir, pdf_only), daemon=True).start()
 
     def stop(self):
         with self.lock:
@@ -616,7 +616,7 @@ class _ValRunner:
         with self.lock:
             it.update(kw)
 
-    def _loop(self, bk, approve: bool, headless: bool):
+    def _loop(self, bk, approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False):
         try:
             try:
                 bk.ensure_bot_deps(lambda *_: None)
@@ -637,6 +637,10 @@ class _ValRunner:
                     cmd.append("--approve")
                 if headless:
                     cmd.append("--headless")
+                if pdf_dir:
+                    cmd += ["--pdf-dir", pdf_dir, "--invoice", it["invoice"]]
+                if pdf_only:
+                    cmd.append("--pdf-only")
                 log_path = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', it['invoice'])}.log"
                 t0, last_err = time.monotonic(), ""
                 try:
@@ -660,8 +664,13 @@ class _ValRunner:
                 if self.stop_flag and rc != 0:
                     self._set(it, status="stopped", message="Stopped", seconds=secs)
                 elif rc == 0:
-                    self._set(it, status="done", seconds=secs,
-                              message="Validated + approved" if approve else "Validated")
+                    if pdf_only:
+                        msg = "PDF saved"
+                    else:
+                        msg = "Validated + approved" if approve else "Validated"
+                        if pdf_dir:
+                            msg += " + PDF"
+                    self._set(it, status="done", seconds=secs, message=msg)
                 else:
                     self._set(it, status="failed", seconds=secs, message=(last_err or "See the log")[-300:])
         finally:
@@ -788,16 +797,26 @@ def _render_validate(other_busy: bool = False):
             if r["run"] and po:
                 items.append({"invoice": _cell(r["invoice"]), "po": po, "plan": _cell(r["plan"])})
 
-    do_approve = st.checkbox("Also click Approve after Validate", value=False, disabled=running, key="pk_v_approve",
-                             help="Off: the robot stops after Validate. On: it also clicks Approve - final in Nexus.")
+    pdf_only = st.checkbox("Only save PDF (plan is already validated / approved)", value=False, disabled=running,
+                           key="pk_v_pdfonly", help="Skips Validate and Approve - just Print / PDF > Print This Page > PDF.")
+    do_pdf = pdf_only or st.checkbox("Also save the Packing Plan as PDF", value=False, disabled=running, key="pk_v_pdf",
+                                     help="Nexus: Print / PDF > Print This Page. Saved as <invoice>.pdf")
+    pdf_dir = ""
+    if do_pdf:
+        pdf_dir = st.text_input("PDF folder", value=str(PK_DIR / "pdf_out"), disabled=running, key="pk_v_pdfdir").strip()
+    do_approve = False
+    if not pdf_only:
+        do_approve = st.checkbox("Also click Approve after Validate", value=False, disabled=running, key="pk_v_approve",
+                                 help="Off: the robot stops after Validate. On: it also clicks Approve - final in Nexus.")
     if do_approve:
         st.warning("Approve is final in Nexus. Try one invoice first.")
     settings = bk.load_settings()
     headless = (not IS_WINDOWS) or bool(settings.get("headless"))
     c1, c2 = st.columns(2)
-    if c1.button(f"▶ Validate {len(items)} invoice(s)", type="primary", key="pk_v_start", use_container_width=True,
-                 disabled=running or blocked or not items or not bk.env_status()["credentials"]):
-        vr.start(bk, items, do_approve, headless)
+    label = f"▶ Save PDF for {len(items)} invoice(s)" if pdf_only else f"▶ Validate {len(items)} invoice(s)"
+    if c1.button(label, type="primary", key="pk_v_start", use_container_width=True,
+                 disabled=running or blocked or not items or not bk.env_status()["credentials"] or (do_pdf and not pdf_dir)):
+        vr.start(bk, items, do_approve, headless, pdf_dir if do_pdf else "", pdf_only)
         st.rerun()
     if c2.button("■ Stop", key="pk_v_stop", use_container_width=True, disabled=not running):
         vr.stop()
@@ -818,6 +837,17 @@ def _render_validate(other_busy: bool = False):
         lp = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', pick)}.log"
         st.code("\n".join(lp.read_text("utf-8", errors="replace").splitlines()[-60:]) if lp.exists() else "(no log yet)",
                 language="text")
+    if view and not running and st.session_state.get("pk_v_pdfdir") and Path(st.session_state["pk_v_pdfdir"]).is_dir():
+        import zipfile
+        done = {re.sub(r"[^A-Za-z0-9_.-]", "_", i["invoice"]) for i in view if i["status"] == "done"}
+        files = [f for f in Path(st.session_state["pk_v_pdfdir"]).glob("*.pdf") if f.stem in done]
+        if files:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in files:
+                    z.write(f, f.name)
+            st.download_button(f"⬇ Download {len(files)} PDF(s) (.zip)", buf.getvalue(), "packing_plans.zip",
+                               "application/zip", key="pk_v_zip")
     if running:
         time.sleep(1.5)
         st.rerun()
@@ -825,7 +855,7 @@ def _render_validate(other_busy: bool = False):
 
 def render_packing_plan(other_busy: bool = False):
     st.title("📋 Nexus Packing Plan Robot")
-    t_create, t_val = st.tabs(["📋 Create packing plans", "✅ Validate plans"])
+    t_create, t_val = st.tabs(["📋 Create packing plans", "✅ Validate / PDF"])
     val_running = _val_runner().running
     with t_create:
         st.caption("Upload the buyer's packing plan → cartons are split and sizes become TAC codes → the robot creates the "
