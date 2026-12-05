@@ -1004,33 +1004,66 @@ def _render_validate(other_busy: bool = False):
     if blocked and not running:
         st.caption("Another robot is running - wait for it to finish (they share the same Nexus account).")
 
-    up = st.file_uploader("Buyer's packing plan (.xlsx) - the invoices and their POs are read automatically",
-                          type=["xlsx", "xlsm"], key="pk_v_up", disabled=running or blocked)
-    if up is not None:
-        key = f"{up.name}-{up.size}"
+    ups = st.file_uploader("Buyer's packing plan(s) (.xlsx) - select one or several files; the invoices and their POs are read automatically",
+                           type=["xlsx", "xlsm"], accept_multiple_files=True, key="pk_v_ups", disabled=running or blocked)
+    if ups:
+        key = tuple((f.name, f.size) for f in ups)
         if st.session_state.get("pk_v_key") != key:
-            rows, err = _read_validate_list(up.getvalue())
-            st.session_state.update(pk_v_key=key, pk_v_rows=rows, pk_v_err=err, pk_v_raw=up.getvalue(), pk_v_name=up.name)
+            files: dict[str, bytes] = {}
+            rows_all: list[dict] = []
+            warns: list[str] = []
+            seen: dict[str, str] = {}
+            for f in ups:
+                fname = f.name
+                if fname in files:                                    # same file name twice -> keep both
+                    stem, dot, ext = fname.rpartition(".")
+                    n = 2
+                    while f"{stem} ({n}).{ext}" in files:
+                        n += 1
+                    fname = f"{stem} ({n}).{ext}"
+                raw_ = f.getvalue()
+                rws, err_ = _read_validate_list(raw_)
+                if err_:
+                    warns.append(f"{f.name}: {err_}")
+                    continue
+                files[fname] = raw_
+                for r_ in rws:
+                    if r_["invoice"] in seen:
+                        warns.append(f"Invoice {r_['invoice']} is in both '{seen[r_['invoice']]}' and '{fname}' - "
+                                     f"only the first one is used.")
+                        continue
+                    seen[r_["invoice"]] = fname
+                    r_["file"] = fname
+                    rows_all.append(r_)
+            st.session_state.update(pk_v_key=key, pk_v_rows=rows_all, pk_v_warn=warns, pk_v_files=files,
+                                    pk_v_err="" if rows_all else "No invoices found in the uploaded file(s).")
             st.session_state.pop("pk_v_pending", None)
+            for k in ("pk_v_xl_key", "pk_v_xl", "pk_v_xl_saved", "pk_v_xl_dest"):
+                st.session_state.pop(k, None)
     else:
-        for k in ("pk_v_key", "pk_v_rows", "pk_v_err", "pk_v_raw", "pk_v_name", "pk_v_xl_key", "pk_v_xl"):
+        for k in ("pk_v_key", "pk_v_rows", "pk_v_err", "pk_v_warn", "pk_v_files", "pk_v_xl_key", "pk_v_xl",
+                  "pk_v_xl_saved", "pk_v_xl_dest"):
             st.session_state.pop(k, None)
+
+    for w_ in st.session_state.get("pk_v_warn") or []:
+        st.warning(w_)
 
     items: list[dict] = []
     if st.session_state.get("pk_v_err"):
         st.error(st.session_state["pk_v_err"])
     elif st.session_state.get("pk_v_rows"):
         rows = st.session_state["pk_v_rows"]
-        st.success(f"{len(rows)} invoice(s) found. The first PO of each invoice is used - change it in the table if you "
+        n_files = len({r["file"] for r in rows})
+        st.success(f"{len(rows)} invoice(s) found in {n_files} file(s). The first PO of each invoice is used - change it in the table if you "
                    "want another one. Leave 'plan' empty to open the first plan with status New.")
         def _ran_txt(inv):
             lr = _last_run(bk, inv)
             return (f"✅ {lr['when']} ({lr['mode']})" + (f" · plan {lr['plan']}" if lr.get("plan") else "")) if lr else ""
-        df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "already run": _ran_txt(r["invoice"]),
+        df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "file": r["file"], "already run": _ran_txt(r["invoice"]),
                             "POs": len(r["pos"]), "PO to search": r["pos"][0],
                             "plan": r["plan"]} for r in rows])
         ed = st.data_editor(df, hide_index=True, use_container_width=True, key="pk_v_ed",
-                            disabled=["invoice", "already run", "POs"] if not running else list(df.columns),
+                            disabled=["invoice", "file", "already run", "POs"] if not running else list(df.columns),
                             column_config={"run": st.column_config.CheckboxColumn("run"),
                                            "PO to search": st.column_config.TextColumn("PO to search"),
                                            "plan": st.column_config.TextColumn("plan", help="Nexus plan number (optional)")})
@@ -1114,7 +1147,8 @@ def _render_validate(other_busy: bool = False):
     if view and not running and st.session_state.get("pk_v_pdfdir") and Path(st.session_state["pk_v_pdfdir"]).is_dir():
         import zipfile
         done = {re.sub(r"[^A-Za-z0-9_.-]", "_", i["invoice"]) for i in view if i["status"] == "done"}
-        files = [f for f in Path(st.session_state["pk_v_pdfdir"]).glob("*.pdf") if f.stem in done]
+        files = [f for f in Path(st.session_state["pk_v_pdfdir"]).glob("*.pdf")
+                 if f.stem in done or f.stem == "Packing_Plans_COMBINED"]
         if files:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1122,40 +1156,55 @@ def _render_validate(other_busy: bool = False):
                     z.write(f, f.name)
             st.download_button(f"⬇ Download {len(files)} PDF(s) (.zip)", buf.getvalue(), "packing_plans.zip",
                                "application/zip", key="pk_v_zip")
-    raw_xl = st.session_state.get("pk_v_raw")
+    files_xl: dict = st.session_state.get("pk_v_files") or {}
+    rows_xl = st.session_state.get("pk_v_rows") or []
     plans: dict[str, str] = {}
-    if raw_xl:
-        for r_ in st.session_state.get("pk_v_rows") or []:
+    if files_xl:
+        for r_ in rows_xl:
             lr_ = _last_run(bk, r_["invoice"])
             if lr_ and lr_.get("plan"):
                 plans[r_["invoice"]] = lr_["plan"]
     plans.update({i["invoice"]: i["plan_no"] for i in view if i["status"] == "done" and i.get("plan_no")})
-    if raw_xl and plans and not running:
+    if files_xl and plans and not running:
         ck = (st.session_state.get("pk_v_key"), tuple(sorted(plans.items())))
         if st.session_state.get("pk_v_xl_key") != ck:
-            st.session_state.update(pk_v_xl_key=ck, pk_v_xl=_xlsx_write_plans(raw_xl, plans))
-        xl_bytes, xl_rep, xl_err = st.session_state["pk_v_xl"]
-        st.subheader("Packing Plan numbers → Excel")
-        if xl_err:
-            st.error(xl_err)
-        else:
-            st.dataframe(pd.DataFrame(xl_rep), hide_index=True, use_container_width=True)
+            file_of = {r_["invoice"]: r_["file"] for r_ in rows_xl}
+            res = {}
+            for fname, raw_ in files_xl.items():                   # each uploaded Excel gets its OWN plan numbers
+                fp = {inv: pn for inv, pn in plans.items() if file_of.get(inv) == fname}
+                if fp:
+                    res[fname] = _xlsx_write_plans(raw_, fp)
+            st.session_state.update(pk_v_xl_key=ck, pk_v_xl=res)
+        res = st.session_state.get("pk_v_xl") or {}
+        if res:
+            st.subheader("Packing Plan numbers → Excel")
             pdf_dir_ = (st.session_state.get("pk_v_pdfdir") or "").strip()
             if pdf_dir_ and st.session_state.get("pk_v_xl_saved") != ck:       # also keep a copy next to the PDFs
                 try:
                     Path(pdf_dir_).mkdir(parents=True, exist_ok=True)
-                    dest = Path(pdf_dir_) / (st.session_state.get("pk_v_name") or "packing_plan.xlsx")
-                    dest.write_bytes(xl_bytes)
+                    dests = []
+                    for fname, (xb, _rep, xe) in res.items():
+                        if not xe:
+                            dest = Path(pdf_dir_) / fname
+                            dest.write_bytes(xb)
+                            dests.append(str(dest))
                     st.session_state["pk_v_xl_saved"] = ck
-                    st.session_state["pk_v_xl_dest"] = str(dest)
+                    st.session_state["pk_v_xl_dest"] = dests
                 except Exception:  # noqa: BLE001
                     pass
             if st.session_state.get("pk_v_xl_saved") == ck and st.session_state.get("pk_v_xl_dest"):
-                st.caption(f"Copy saved with the PDFs: `{st.session_state['pk_v_xl_dest']}`")
-            st.download_button("⬇ Download Excel with the Packing Plan numbers", xl_bytes,
-                               st.session_state.get("pk_v_name") or "packing_plan.xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="pk_v_xl_dl",
-                               help="Same file as you uploaded - only the PACKING PLAN column is filled for the invoices that ran OK.")
+                st.caption("Copies saved with the PDFs: " + ", ".join(f"`{d}`" for d in st.session_state["pk_v_xl_dest"]))
+            for n_, (fname, (xl_bytes, xl_rep, xl_err)) in enumerate(res.items()):
+                if len(files_xl) > 1:
+                    st.markdown(f"**{fname}**")
+                if xl_err:
+                    st.error(xl_err)
+                    continue
+                st.dataframe(pd.DataFrame(xl_rep), hide_index=True, use_container_width=True)
+                st.download_button(f"⬇ Download {fname} with the Packing Plan numbers", xl_bytes, fname,
+                                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   key=f"pk_v_xl_dl_{n_}",
+                                   help="Same file as you uploaded - only the PACKING PLAN column is filled for the invoices that ran OK.")
     if running:
         time.sleep(1.5)
         st.rerun()
