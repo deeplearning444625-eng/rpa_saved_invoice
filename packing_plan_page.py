@@ -647,6 +647,8 @@ class _ValRunner:
                 secs = round(time.monotonic() - t0, 1)
                 if self.stop_flag and rc != 0:
                     self._set(it, status="stopped", message="Stopped", seconds=secs)
+                elif rc == 3:
+                    self._set(it, status="skipped", seconds=secs, message="Skipped - no Validate / Approve button on the plan")
                 elif rc == 0:
                     if pdf_only:
                         msg = "PDF saved"
@@ -724,7 +726,8 @@ def _read_validate_list(raw: bytes):
     return list(inv.values()), ""
 
 
-VAL_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ done", "failed": "❌ failed", "stopped": "⏹ stopped"}
+VAL_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ done", "failed": "❌ failed", "stopped": "⏹ stopped",
+            "skipped": "⏭ skipped"}
 
 
 def _render_validate(other_busy: bool = False):
@@ -814,8 +817,9 @@ def _render_validate(other_busy: bool = False):
         view = [dict(i) for i in vr.items]
     if view:
         n_done = sum(i["status"] == "done" for i in view)
-        st.progress(sum(i["status"] in ("done", "failed", "stopped") for i in view) / len(view),
-                    text=f"{n_done} done · {sum(i['status'] == 'failed' for i in view)} failed · {len(view)} total")
+        st.progress(sum(i["status"] in ("done", "failed", "stopped", "skipped") for i in view) / len(view),
+                    text=f"{n_done} done · {sum(i['status'] == 'skipped' for i in view)} skipped · "
+                         f"{sum(i['status'] == 'failed' for i in view)} failed · {len(view)} total")
         st.dataframe(pd.DataFrame([{"invoice": i["invoice"], "PO": i["po"], "plan": i["plan"],
                                     "status": VAL_ICON.get(i["status"], i["status"]), "seconds": i["seconds"],
                                     "message": i["message"]} for i in view]),
