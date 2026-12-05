@@ -10,6 +10,10 @@ Optional PDF (main.py sets pdf_dir / pdf_name / pdf_only): after Validate/Approv
 Print / PDF > Print This Page and saves the "Packing Plan - Print Options" page as <pdf_dir>/<pdf_name>.pdf.
 With pdf_only it skips Validate/Approve and only saves the PDF (for plans that are already approved).
 
+Combined PDF: after every saved PDF the robot also (re)builds ONE combined file in the same folder
+(<pdf_dir>/<combine_name>.pdf = every other PDF in the folder, sorted by file name, with a bookmark per file).
+Set combine_name = "" (main.py: --combine-name "") to switch it off.
+
 PDF note: "Print This Page" does NOT open a new tab. Nexus shows an in-page pop-up (modal) that holds the
 print view in an iframe. Printing the main page therefore gives the whole Preview page plus a clipped
 pop-up. The robot now finds that iframe, opens its URL in its own tab and prints only that.
@@ -17,6 +21,7 @@ pop-up. The robot now finds that iframe, opens its URL in its own tab and prints
 from __future__ import annotations
 
 import base64
+import os
 import re
 from pathlib import Path
 
@@ -41,6 +46,7 @@ class ValidateApproveStep(Step):
     pdf_dir = None     # main.py: folder -> also save the Packing Plan as PDF
     pdf_name = ""      # main.py: file name (invoice no.)
     pdf_only = False   # main.py: True -> skip Validate/Approve, only save the PDF
+    combine_name = "Packing_Plans_COMBINED"   # main.py --combine-name; "" = do not build the combined PDF
     skipped = False    # set True when the plan has neither Validate nor Approve (main.py then exits with code 3)
 
     VALIDATE = _btn("Validate")
@@ -158,6 +164,44 @@ class ValidateApproveStep(Step):
             raise RuntimeError("saved PDF is not the 'Packing Plan - Print Options' page "
                                "(it looks like the Preview page / a clipped pop-up)")
 
+    def _combine_pdfs(self, out_dir: Path) -> None:
+        """(Re)build ONE combined PDF with every other PDF in out_dir (sorted by name, one bookmark per file).
+        Written to a temp file and then swapped in, so a half-written combined file never exists.
+        A problem here only logs a warning - the single PDF is already saved and must not be lost."""
+        if not self.combine_name:
+            return
+        try:
+            from pypdf import PdfReader, PdfWriter
+        except Exception:
+            self.log.warning("pypdf not installed - combined PDF not updated (pip install pypdf)")
+            return
+        try:
+            cname = re.sub(r"[^A-Za-z0-9_.-]", "_", self.combine_name)
+            combined = out_dir / f"{cname}.pdf"
+            files = sorted((f for f in out_dir.glob("*.pdf") if f.name.lower() != combined.name.lower()),
+                           key=lambda f: f.name.lower())
+            writer = PdfWriter()
+            used = 0
+            for f in files:
+                try:
+                    reader = PdfReader(str(f))
+                    start = len(writer.pages)
+                    for pg in reader.pages:
+                        writer.add_page(pg)
+                    writer.add_outline_item(f.stem, start)
+                    used += 1
+                except Exception as e:
+                    self.log.warning(f"Combined PDF: skipped unreadable file {f.name}: {e}")
+            if not used:
+                return
+            tmp = out_dir / f"{cname}.tmp"
+            with open(tmp, "wb") as fh:
+                writer.write(fh)
+            os.replace(tmp, combined)
+            self.log.info(f"Combined PDF updated: {combined} ({used} file(s), {len(writer.pages)} page(s))")
+        except Exception as e:
+            self.log.warning(f"Combined PDF could not be built: {e}")
+
     def _save_pdf(self) -> None:
         try:
             self._save_pdf_inner()
@@ -234,6 +278,7 @@ class ValidateApproveStep(Step):
             raise RuntimeError(f"PDF was not created or is empty: {out}")
         self._check_pdf(out)
         self.log.info(f"Packing Plan PDF saved: {out}")
+        self._combine_pdfs(out_dir)
 
     def run(self) -> None:
         # a confirm box ("Are you sure?") may follow a click - accept it and log it
