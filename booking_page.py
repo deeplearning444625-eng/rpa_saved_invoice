@@ -253,6 +253,46 @@ def _pdf_panel():
                               key=f"bk_dl_{f.name}")
 
 
+def _clear_old(D):
+    """Popover with a confirm button: delete saved PDFs and/or finished runs. Never touches a run that is still going."""
+    pdfs = list(PDF_DIR.glob("*.pdf")) if PDF_DIR.exists() else []
+    done_ids = [i for i, r in list(D.RUNS.items()) if r["code"] is not None]
+    batch = D.BATCH.get("cur")
+    batch_done = bool(batch) and batch["state"] != "running"
+    if not (pdfs or done_ids or batch_done):
+        return
+    busy = is_busy()
+    with st.popover("🗑 Clear old runs"):
+        st.caption("Removes old results so the progress list and the zip only hold new work. "
+                   "Tip: press **Download all** first - deleted PDFs cannot be restored.")
+        c_pdf = st.checkbox(f"Saved PDFs ({len(pdfs)})", value=True, key="bk_clr_pdf", disabled=not pdfs)
+        c_run = st.checkbox(f"Finished runs, logs and results table ({len(done_ids)} runs)", value=True,
+                            key="bk_clr_runs", disabled=not (done_ids or batch_done))
+        if busy:
+            st.warning("A robot is running. Wait until it finishes, or press Stop.")
+        if st.button("Delete selected", type="primary", key="bk_clr_go", disabled=busy or not (c_pdf or c_run)):
+            n_del = 0
+            if c_pdf:
+                for f in pdfs:
+                    try:
+                        f.unlink()
+                        n_del += 1
+                    except OSError:
+                        pass
+            if c_run:
+                for i in done_ids:
+                    D.RUNS.pop(i, None)
+                if batch_done:
+                    D.BATCH.pop("cur", None)
+                    try:
+                        D.batch_view()
+                    except Exception:                      # the engine needs a batch to exist: put it back
+                        D.BATCH["cur"] = batch
+                st.session_state.pop("bk_run_pick", None)
+            st.toast(f"Cleared: {n_del} PDF(s)" + (f", {len(done_ids)} run(s)" if c_run else ""))
+            st.rerun()
+
+
 @st.fragment(run_every=1.5)
 def _log_panel():
     D = _engine()
@@ -630,6 +670,7 @@ def render_booking(other_busy=False):
 
     # ================================================================ right: progress, results, PDFs, log, screenshots
     with right:
+        _clear_old(D)
         _progress_panel()
         _pdf_panel()
         _log_panel()
