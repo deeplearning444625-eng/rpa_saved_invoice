@@ -568,6 +568,49 @@ def _render_create(other_busy: bool = False):
 
 
 # ================================================================ "Validate plans": pick ONE PO per invoice -> Validate
+HISTORY_FILE = PK_DIR / "validate_history.json"
+_HIST_LOCK = threading.Lock()
+
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))
+
+
+def _hist_load() -> dict:
+    try:
+        import json
+        return json.loads(HISTORY_FILE.read_text("utf-8")) if HISTORY_FILE.exists() else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _hist_add(invoice: str, status: str, mode: str) -> None:
+    """Remember that an invoice was run (so the UI can ask before running it again)."""
+    import json
+    with _HIST_LOCK:
+        h = _hist_load()
+        h[invoice] = {"when": datetime.now().strftime("%Y-%m-%d %H:%M"), "status": status, "mode": mode}
+        try:
+            HISTORY_FILE.write_text(json.dumps(h, ensure_ascii=False, indent=1), "utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _last_run(bk, invoice: str) -> dict | None:
+    """Earlier successful run of this invoice: from the history file, else from an old robot log that finished OK."""
+    h = _hist_load().get(invoice)
+    if h and h.get("status") == "done":
+        return h
+    lp = bk.JOB_LOGS / f"validate_{_safe(invoice)}.log"
+    try:
+        if lp.exists() and "All steps completed" in lp.read_text("utf-8", errors="replace"):
+            return {"when": datetime.fromtimestamp(lp.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    "status": "done", "mode": "earlier run"}
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 class _ValRunner:
     """Runs `main.py --flow validate` once per invoice, one after the other, in a background thread."""
 
@@ -657,6 +700,7 @@ class _ValRunner:
                         if pdf_dir:
                             msg += " + PDF"
                     self._set(it, status="done", seconds=secs, message=msg)
+                    _hist_add(it["invoice"], "done", msg)
                 else:
                     self._set(it, status="failed", seconds=secs, message=(last_err or "See the log")[-300:])
         finally:
@@ -667,7 +711,7 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
-_VAL_RUNNER_VERSION = 2   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+_VAL_RUNNER_VERSION = 3   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
 
 
 @st.cache_resource
@@ -764,6 +808,7 @@ def _render_validate(other_busy: bool = False):
         if st.session_state.get("pk_v_key") != key:
             rows, err = _read_validate_list(up.getvalue())
             st.session_state.update(pk_v_key=key, pk_v_rows=rows, pk_v_err=err)
+            st.session_state.pop("pk_v_pending", None)
     else:
         for k in ("pk_v_key", "pk_v_rows", "pk_v_err"):
             st.session_state.pop(k, None)
@@ -775,10 +820,14 @@ def _render_validate(other_busy: bool = False):
         rows = st.session_state["pk_v_rows"]
         st.success(f"{len(rows)} invoice(s) found. The first PO of each invoice is used - change it in the table if you "
                    "want another one. Leave 'plan' empty to open the first plan with status New.")
-        df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "POs": len(r["pos"]), "PO to search": r["pos"][0],
+        def _ran_txt(inv):
+            lr = _last_run(bk, inv)
+            return f"✅ {lr['when']} ({lr['mode']})" if lr else ""
+        df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "already run": _ran_txt(r["invoice"]),
+                            "POs": len(r["pos"]), "PO to search": r["pos"][0],
                             "plan": r["plan"]} for r in rows])
         ed = st.data_editor(df, hide_index=True, use_container_width=True, key="pk_v_ed",
-                            disabled=["invoice", "POs"] if not running else list(df.columns),
+                            disabled=["invoice", "already run", "POs"] if not running else list(df.columns),
                             column_config={"run": st.column_config.CheckboxColumn("run"),
                                            "PO to search": st.column_config.TextColumn("PO to search"),
                                            "plan": st.column_config.TextColumn("plan", help="Nexus plan number (optional)")})
@@ -806,12 +855,43 @@ def _render_validate(other_busy: bool = False):
     label = f"▶ Save PDF for {len(items)} invoice(s)" if pdf_only else f"▶ Validate {len(items)} invoice(s)"
     if c1.button(label, type="primary", key="pk_v_start", use_container_width=True,
                  disabled=running or blocked or not items or not bk.env_status()["credentials"] or (do_pdf and not pdf_dir)):
-        vr.start(bk, items, do_approve, headless, pdf_dir if do_pdf else "", pdf_only)
-        st.rerun()
+        job = dict(items=items, approve=do_approve, headless=headless, pdf_dir=pdf_dir if do_pdf else "", pdf_only=pdf_only)
+        if any(_last_run(bk, i["invoice"]) for i in items):
+            st.session_state["pk_v_pending"] = job          # ask first - see the confirmation box below
+        else:
+            st.session_state.pop("pk_v_pending", None)
+            vr.start(bk, job["items"], job["approve"], job["headless"], job["pdf_dir"], job["pdf_only"])
+            st.rerun()
     if c2.button("■ Stop", key="pk_v_stop", use_container_width=True, disabled=not running):
         vr.stop()
         time.sleep(1)
         st.rerun()
+
+    pend = st.session_state.get("pk_v_pending")
+    if pend and running:
+        st.session_state.pop("pk_v_pending", None)
+    elif pend:
+        dups = {i["invoice"]: _last_run(bk, i["invoice"]) for i in pend["items"]}
+        dups = {k: v for k, v in dups.items() if v}
+        fresh = [i for i in pend["items"] if i["invoice"] not in dups]
+        with st.container(border=True):
+            st.warning(f"⚠️ {len(dups)} of {len(pend['items'])} invoice(s) already ran. Run them again?")
+            st.dataframe(pd.DataFrame([{"invoice": k, "last run": v["when"], "result": v["mode"]} for k, v in dups.items()]),
+                         hide_index=True, use_container_width=True)
+            b1, b2, b3 = st.columns(3)
+            if b1.button(f"▶ Run all {len(pend['items'])} again", key="pk_v_go_all", use_container_width=True,
+                         disabled=blocked):
+                st.session_state.pop("pk_v_pending", None)
+                vr.start(bk, pend["items"], pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"])
+                st.rerun()
+            if b2.button(f"⏭ Skip already-run, run {len(fresh)} new", key="pk_v_go_new", use_container_width=True,
+                         disabled=blocked or not fresh):
+                st.session_state.pop("pk_v_pending", None)
+                vr.start(bk, fresh, pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"])
+                st.rerun()
+            if b3.button("✖ Cancel", key="pk_v_go_no", use_container_width=True):
+                st.session_state.pop("pk_v_pending", None)
+                st.rerun()
 
     with vr.lock:
         view = [dict(i) for i in vr.items]
