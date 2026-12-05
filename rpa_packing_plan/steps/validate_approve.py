@@ -7,8 +7,12 @@ Links | Validate | Cancel | Edit | Refresh Order | Excel | Print / PDF).
 Safe to run again: if the plan is already validated (Approve is showing) Validate is skipped.
 
 Optional PDF (main.py sets pdf_dir / pdf_name / pdf_only): after Validate/Approve the robot clicks
-Print / PDF > Print This Page and saves the page as <pdf_dir>/<pdf_name>.pdf. With pdf_only it skips
-Validate/Approve and only saves the PDF (for plans that are already approved).
+Print / PDF > Print This Page and saves the "Packing Plan - Print Options" page as <pdf_dir>/<pdf_name>.pdf.
+With pdf_only it skips Validate/Approve and only saves the PDF (for plans that are already approved).
+
+PDF note: "Print This Page" does NOT open a new tab. Nexus shows an in-page pop-up (modal) that holds the
+print view in an iframe. Printing the main page therefore gives the whole Preview page plus a clipped
+pop-up. The robot now finds that iframe, opens its URL in its own tab and prints only that.
 """
 from __future__ import annotations
 
@@ -120,6 +124,40 @@ class ValidateApproveStep(Step):
         self.page.wait_for_load_state("domcontentloaded")
 
     # ---- 9. Print / PDF > Print This Page > PDF file ---------------------
+    def _find_print_frame(self, timeout_ms: int):
+        """Return the iframe of the 'Print This Page' pop-up (the one that contains 'Print Options'), or None."""
+        waited = 0
+        while waited < timeout_ms:
+            self.ensure_active()
+            for fr in self.page.frames:
+                if fr == self.page.main_frame:
+                    continue
+                try:
+                    if "Print Options" in fr.inner_text("body", timeout=1000):
+                        return fr
+                except Exception:
+                    continue
+            self.page.wait_for_timeout(500)
+            waited += 500
+        return None
+
+    def _check_pdf(self, out: Path) -> None:
+        """Fail loudly if the saved PDF is the Preview page instead of the Print Options page.
+        Needs 'pypdf' (pip install pypdf); if it is not installed the check is skipped."""
+        try:
+            from pypdf import PdfReader
+        except Exception:
+            self.log.info("pypdf not installed - PDF content check skipped (pip install pypdf)")
+            return
+        try:
+            text = "\n".join((p.extract_text() or "") for p in PdfReader(str(out)).pages)
+        except Exception as e:
+            self.log.info(f"PDF content check skipped (could not read the PDF: {e})")
+            return
+        if "Print Options" not in text or "Packing Plan - Preview" in text:
+            raise RuntimeError("saved PDF is not the 'Packing Plan - Print Options' page "
+                               "(it looks like the Preview page / a clipped pop-up)")
+
     def _save_pdf(self) -> None:
         try:
             self._save_pdf_inner()
@@ -150,19 +188,34 @@ class ValidateApproveStep(Step):
                 ['a:text-is("Print This Page")', 'li:text-is("Print This Page")', ':text-is("Print This Page")'],
                 timeout=10000)
 
-            target = self.page
-            try:
-                with ctx.expect_page(timeout=15000) as info:    # "Print This Page" normally opens a new tab
+            target = None
+            try:     # some Nexus builds open a new tab - give it a short chance (was 15 s, now 3 s)
+                with ctx.expect_page(timeout=3000) as info:
                     item.click()
                 target = info.value
                 target.wait_for_load_state("load")
                 target.wait_for_timeout(1500)
+                self.log.info("Print This Page opened a new tab")
             except Exception:
-                self.log.info("No new tab opened - printing the current page")
+                target = None    # normal case: Nexus opens an in-page pop-up with an iframe
+
+            if target is None:
+                frame = self._find_print_frame(20000)
+                if frame is None:
+                    raise RuntimeError("Print This Page was clicked but the print view (Print Options) never appeared")
+                url = frame.url or ""
+                self.log.info(f"Print view found in a pop-up iframe - printing only that: {url[:120]}")
+                target = ctx.new_page()          # same context = same login cookies
+                if url.startswith("http"):
+                    target.goto(url, wait_until="load")
+                else:                            # about:blank / srcdoc fallback
+                    target.set_content(frame.content())
+                target.wait_for_timeout(1500)
 
             try:
                 try:
-                    target.pdf(path=str(out), format="A4", print_background=True)
+                    target.pdf(path=str(out), format="A4", print_background=True,
+                               margin={"top": "10mm", "bottom": "10mm", "left": "8mm", "right": "8mm"})
                 except Exception as e1:
                     try:   # fallback: Chrome DevTools protocol
                         cdp = ctx.new_cdp_session(target)
@@ -179,6 +232,7 @@ class ValidateApproveStep(Step):
 
         if not out.exists() or out.stat().st_size < 1000:
             raise RuntimeError(f"PDF was not created or is empty: {out}")
+        self._check_pdf(out)
         self.log.info(f"Packing Plan PDF saved: {out}")
 
     def run(self) -> None:
