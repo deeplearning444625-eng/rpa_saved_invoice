@@ -144,6 +144,7 @@ class FindOrderStep(NavigateToPackingPlanStep):
             f"{self.dump_inputs()}")
 
     name = "Step 2 - Find order (Orders > PO > Apply > icon > Plan/Shipment > Add/Remove)"
+    stop_at_plan = False   # main.py sets True for the validate flow: stop on the plan page, no Add/Remove (7/7 = Validate > Approve)
 
     def run(self):
         page = self.page
@@ -193,6 +194,12 @@ class FindOrderStep(NavigateToPackingPlanStep):
         new_tab = self.click_follow(link)
         if new_tab:
             self.page = new_tab
+
+        if self.stop_at_plan:
+            self.page.wait_for_load_state("domcontentloaded")
+            self.log.info("7/7 Plan opened - next: Validate > Approve (no Add/Remove)")
+            self.log.info("[bold green]Packing Plan opened[/bold green]")
+            return self.page
 
         self.log.info("7/7 Click Add/Remove")
         with self.timed("add_remove"):
