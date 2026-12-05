@@ -598,12 +598,48 @@ def _xlsx_sheet_path(zf, sheet_index: int) -> str:
     raise KeyError("worksheet part not found")
 
 
-def _patch_plan_cells(xml: str, col: str, targets: dict[int, str]) -> str:
+def _plan_col_styles(xml: str, col: str, hrow: int) -> set[str]:
+    """Style ids used by the cells of the plan column below the header ('0' when a cell has none)."""
+    out = {"0"}
+    for m in re.finditer(r'<c\b[^>]*?\br="%s(\d+)"([^>]*?)(?:/>|>.*?</c>)' % col, xml, re.S):
+        if int(m.group(1)) > hrow:
+            sm = re.search(r'\bs="(\d+)"', m.group(0)[: m.group(0).index(">") + 1])
+            out.add(sm.group(1) if sm else "0")
+    return out
+
+
+def _numfmt_zero_styles(styles_xml: str, bases: set[str]):
+    """Append a copy of each base cell style with number format '0' (plain whole number, no 6.29E+11).
+    Returns (new styles.xml, {base style id: new style id})."""
+    m = re.search(r"<cellXfs\b[^>]*>(.*?)</cellXfs>", styles_xml, re.S)
+    if not m:
+        raise ValueError("no cellXfs")
+    xfs = re.findall(r"<xf\b[^>]*?(?:/>|>.*?</xf>)", m.group(1), re.S)
+    mapping, clones = {}, []
+    for b in sorted(bases, key=int):
+        xf = xfs[int(b)]
+        i = xf.index(">")
+        tag, rest = xf[: i + 1], xf[i + 1:]
+        selfclose = tag.endswith("/>")
+        if selfclose:
+            tag = tag[:-2].rstrip()
+        tag = re.sub(r'\s(numFmtId|applyNumberFormat)="[^"]*"', "", tag)
+        tag = tag.replace("<xf", '<xf numFmtId="1" applyNumberFormat="1"', 1) + ("/>" if selfclose else ">")
+        mapping[b] = str(len(xfs) + len(clones))
+        clones.append(tag + rest)
+    new_block = m.group(0).replace("</cellXfs>", "".join(clones) + "</cellXfs>")
+    new_block = re.sub(r'(<cellXfs\b[^>]*?\bcount=")\d+(")', lambda k: f"{k.group(1)}{len(xfs) + len(clones)}{k.group(2)}", new_block, count=1)
+    return styles_xml.replace(m.group(0), new_block), mapping
+
+
+def _patch_plan_cells(xml: str, col: str, targets: dict[int, str], hrow: int = 1, smap: dict[str, str] | None = None) -> str:
     """Put a number into cell <col><row> for every row in `targets`, editing the sheet XML text directly so that
     everything else in the workbook (shapes, styles, filters, links) stays byte-for-byte as it was."""
     ci = _col_idx(col)
     sm = re.search(r'<c\b[^>]*?\br="%s\d+"[^>]*?\bs="(\d+)"' % col, xml)
     default_s = sm.group(1) if sm else None
+    smap = smap or {}
+    sty = lambda s: smap.get(s or "0", s)      # noqa: E731  old style id -> style with number format '0'
     done: set[int] = set()
 
     def cell_xml(rnum: int, style: str | None, value: str) -> str:
@@ -614,6 +650,16 @@ def _patch_plan_cells(xml: str, col: str, targets: dict[int, str]) -> str:
         rowxml = m.group(0)
         rnum = int(re.search(r'\br="(\d+)"', rowxml[: rowxml.index(">") + 1]).group(1))
         if rnum not in targets:
+            if smap and rnum > hrow:                     # an existing plan number: just show it as a plain number
+                cm = re.search(r'<c\b[^>]*?\br="%s%d"[^>]*?(?:/>|>.*?</c>)' % (col, rnum), rowxml, re.S)
+                if cm and "<v>" in cm.group(0):
+                    c = cm.group(0)
+                    i = c.index(">")
+                    tag = c[: i + 1]
+                    sm_ = re.search(r'\bs="(\d+)"', tag)
+                    tag = (re.sub(r'\bs="\d+"', f's="{sty(sm_.group(1))}"', tag) if sm_
+                           else tag.replace(f'r="{col}{rnum}"', f'r="{col}{rnum}" s="{sty(None)}"', 1))
+                    rowxml = rowxml.replace(c, tag + c[i + 1:], 1)
             return rowxml
         done.add(rnum)
         if "</row>" not in rowxml:                       # self-closing <row .../>
@@ -626,16 +672,16 @@ def _patch_plan_cells(xml: str, col: str, targets: dict[int, str]) -> str:
             ref = re.search(r'\br="([A-Z]+)\d+"', c).group(1)
             if ref == col:                               # replace the existing cell, keep its style
                 st_ = re.search(r'\bs="(\d+)"', c[: c.index(">") + 1])
-                body = body[: cm.start()] + cell_xml(rnum, st_.group(1) if st_ else default_s, targets[rnum]) + body[cm.end():]
+                body = body[: cm.start()] + cell_xml(rnum, sty(st_.group(1) if st_ else default_s), targets[rnum]) + body[cm.end():]
                 return head + body + "</row>"
             if _col_idx(ref) > ci:                       # first cell to the right -> insert before it
-                body = body[: cm.start()] + cell_xml(rnum, default_s, targets[rnum]) + body[cm.start():]
+                body = body[: cm.start()] + cell_xml(rnum, sty(default_s), targets[rnum]) + body[cm.start():]
                 return head + body + "</row>"
-        return head + body + cell_xml(rnum, default_s, targets[rnum]) + "</row>"
+        return head + body + cell_xml(rnum, sty(default_s), targets[rnum]) + "</row>"
 
     xml = re.sub(r"<row\b[^>]*?(?:/>|>.*?</row>)", patch_row, xml, flags=re.S)
     for rnum in sorted(set(targets) - done):             # a row that has no <row> element at all
-        new = f'<row r="{rnum}">{cell_xml(rnum, default_s, targets[rnum])}</row>'
+        new = f'<row r="{rnum}">{cell_xml(rnum, sty(default_s), targets[rnum])}</row>'
         nxt = next((m for m in re.finditer(r'<row\b[^>]*?\br="(\d+)"', xml) if int(m.group(1)) > rnum), None)
         pos = nxt.start() if nxt else xml.index("</sheetData>")
         xml = xml[:pos] + new + xml[pos:]
@@ -690,15 +736,23 @@ def _xlsx_write_plans(raw: bytes, plans: dict[str, str]):
         return b"", report, "None of the invoices was found in the Excel."
     zin = zipfile.ZipFile(io.BytesIO(raw))
     sheet_part = _xlsx_sheet_path(zin, si)
+    col = _col_letters(c_plan)
+    sheet_xml = zin.read(sheet_part).decode("utf-8")
+    styles_xml, smap = None, {}
+    try:                                                  # plan column shown as a plain number (629575697369, not 6.29576E+11)
+        styles_xml, smap = _numfmt_zero_styles(zin.read("xl/styles.xml").decode("utf-8"), _plan_col_styles(sheet_xml, col, hrow))
+    except Exception:  # noqa: BLE001
+        styles_xml, smap = None, {}
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename == sheet_part:
-                data = _patch_plan_cells(data.decode("utf-8"), _col_letters(c_plan), targets).encode("utf-8")
+                data = _patch_plan_cells(sheet_xml, col, targets, hrow, smap).encode("utf-8")
+            elif item.filename == "xl/styles.xml" and styles_xml:
+                data = styles_xml.encode("utf-8")
             zout.writestr(item, data)
     return out.getvalue(), report, ""
-
 
 HISTORY_FILE = PK_DIR / "validate_history.json"
 _HIST_LOCK = threading.Lock()
