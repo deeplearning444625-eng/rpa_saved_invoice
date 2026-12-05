@@ -377,6 +377,10 @@ def render_booking(other_busy=False):
                     save_pdf = o1.toggle("Save the booking PDF after Submit", value=False, key="bk_pp_pdf",
                                          help="Saved in rpa_booking/pdfs as <invoice>_<booking no>.pdf and listed on the "
                                               "right with a Download button.")
+                    allow_nc = o2.toggle("Run invoices whose GPS Customer No. is not in the consignee file", value=True,
+                                         key="bk_pp_allow_nc",
+                                         help="On: such an invoice can run and its comment box is only the Inv No. "
+                                              "(no consignee address). Off: it is skipped, as before.")
 
                     # ---- 3 · check
                     st.subheader("3 · Check the invoices")
@@ -396,10 +400,23 @@ def render_booking(other_busy=False):
                     def eff(j):                                     # the job with the plan / date / season typed in the table
                         return dict(j, **last[j["invoice"]]) if j["invoice"] in last else j
 
-                    probs = {j["invoice"]: D.job_problem(eff(j), load_type, consignees) for j in jobs}
+                    _NC = re.compile(r"GPS Customer No\. [^;]+ is not in the consignee file\.?")
+
+                    def _raw(j):                                    # the original problem text from the engine
+                        return D.job_problem(j, load_type, consignees)
+
+                    def _nc(j):                                     # True: only problem = consignee missing, and the rule is on
+                        p = _raw(j)
+                        return bool(allow_nc and p and _NC.fullmatch(p.strip()))
+
+                    def _problem(j):                                # problem text after the rule is applied
+                        return "" if _nc(j) else _raw(j)
+
+                    probs = {j["invoice"]: _problem(eff(j)) for j in jobs}
                     table = pd.DataFrame([dict(
                         run=(mode == "ready" and not probs[j["invoice"]]),
-                        status=("✅ Ready" if not probs[j["invoice"]] else "⚠ " + probs[j["invoice"]]),
+                        status=(("✅ Ready · comment = Inv No. only" if _nc(eff(j)) else "✅ Ready") if not probs[j["invoice"]]
+                                else "⚠ " + probs[j["invoice"]]),
                         invoice=j["invoice"], plan_ref=eff(j)["plan_ref"], date=eff(j)["date"], season=eff(j)["season"],
                         pos=len(j["po_map"]), pcs=j["pcs"]) for j in jobs])
                     st.caption("Tick **Run** for the invoices to book. Packing plan, date and season can be edited here.")
@@ -421,7 +438,7 @@ def render_booking(other_busy=False):
                     for r in edited.to_dict("records"):
                         j = dict(by_inv[r["invoice"]], plan_ref=_s(r["plan_ref"]), date=_s(r["date"]),
                                  season=_s(r["season"]))
-                        prob = D.job_problem(j, load_type, consignees)
+                        prob = _problem(j)
                         if not r["run"]:
                             unticked += bool(prob)
                         elif prob:
@@ -442,6 +459,10 @@ def render_booking(other_busy=False):
                     if problems:                                    # ONE box for all ticked invoices that cannot run
                         st.warning("These invoices are ticked but will be **skipped**:\n\n"
                                    + "\n".join(f"- {t}" for t in problems))
+                    nc_ready = [j["invoice"] for j in ready if _nc(j)]
+                    if nc_ready:
+                        st.info("No consignee address for: **" + ", ".join(nc_ready) + "** - the Nexus comment box will "
+                                "be the Inv No. only. (Switch the option above off to skip them.)")
                     if unticked:
                         st.info(f"{unticked} invoice(s) cannot run yet - see the Status column "
                                 "(e.g. type the Packing Plan number in the table, then tick Run).")
@@ -452,6 +473,9 @@ def render_booking(other_busy=False):
                     if consignees:
                         with st.expander("Full comment box texts (what will be typed in Nexus)"):
                             for j in jobs:
+                                if _nc(j):
+                                    st.markdown(f"**{_md(j['invoice'])}**: {_md(j['invoice'])}  _(no consignee: Inv No. only)_")
+                                    continue
                                 text, prob = D.booking_comment(j, consignees)
                                 st.markdown(f"**{_md(j['invoice'])}**: ⚠️ {_md(prob)}" if prob else _md(text))
                     with st.expander("Commodity Description texts + source files"):
@@ -470,7 +494,14 @@ def render_booking(other_busy=False):
                     if st.button(f"▶ Run {len(ready)} invoice(s)" + ("" if submit else " (stop at Preview)"),
                                  type="primary", key="bk_pp_run", disabled=not ready or blocked):
                         try:
-                            D.start_batch(dict(rows=D.plan_rows(ready, load_type, fixed, consignees, submit, save_pdf),
+                            if any(_nc(j) for j in ready):          # per invoice: missing consignee -> comment = Inv No. only
+                                rows = []
+                                for j in ready:
+                                    rows += D.plan_rows([j], load_type, fixed, None if _nc(j) else consignees,
+                                                        submit, save_pdf)
+                            else:
+                                rows = D.plan_rows(ready, load_type, fixed, consignees, submit, save_pdf)
+                            D.start_batch(dict(rows=rows,
                                                dry_run=True, headless=headless, auto_close=True,
                                                stop_on_fail=stop_fail))
                             st.toast("Batch started - progress is on the right")
