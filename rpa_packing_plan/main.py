@@ -93,6 +93,8 @@ def main() -> int:
         object.__setattr__(cfg, "po_number", ",".join(all_pos))  # every PO of the invoice goes into the Order(s) box
     ValidateApproveStep.approve = bool(args.approve) if flow == "validate" else True   # validate flow: Approve is optional
     if flow == "validate":
+        FindOrderStep.stop_at_plan = True      # stop on the plan page: 7/7 is Validate > Approve, not Add/Remove
+        FindOrderStep.name = "Step 2 - Find order (Orders > PO > Apply > icon > Plan/Shipment)"
         ValidateApproveStep.pdf_dir = args.pdf_dir
         ValidateApproveStep.pdf_name = args.invoice
         ValidateApproveStep.pdf_only = bool(args.pdf_only)
