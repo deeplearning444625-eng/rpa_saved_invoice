@@ -568,6 +568,138 @@ def _render_create(other_busy: bool = False):
 
 
 # ================================================================ "Validate plans": pick ONE PO per invoice -> Validate
+# ---------------------------------------------------------------- write the Nexus plan number back into the buyer's Excel
+def _col_idx(letters: str) -> int:
+    n = 0
+    for ch in letters:
+        n = n * 26 + ord(ch) - 64
+    return n
+
+
+def _col_letters(idx: int) -> str:
+    s = ""
+    while idx:
+        idx, r = divmod(idx - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _xlsx_sheet_path(zf, sheet_index: int) -> str:
+    """Path of the n-th worksheet xml inside the .xlsx (workbook order)."""
+    wb = zf.read("xl/workbook.xml").decode("utf-8")
+    rels = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    ids = re.findall(r'<sheet\b[^>]*?\br:id="([^"]+)"', wb)
+    rid = ids[sheet_index]
+    for m in re.finditer(r"<Relationship\b[^>]*>", rels):
+        tag = m.group(0)
+        if re.search(r'\bId="%s"' % re.escape(rid), tag):
+            target = re.search(r'\bTarget="([^"]+)"', tag).group(1)
+            return target.lstrip("/") if target.startswith("/") else "xl/" + target
+    raise KeyError("worksheet part not found")
+
+
+def _patch_plan_cells(xml: str, col: str, targets: dict[int, str]) -> str:
+    """Put a number into cell <col><row> for every row in `targets`, editing the sheet XML text directly so that
+    everything else in the workbook (shapes, styles, filters, links) stays byte-for-byte as it was."""
+    ci = _col_idx(col)
+    sm = re.search(r'<c\b[^>]*?\br="%s\d+"[^>]*?\bs="(\d+)"' % col, xml)
+    default_s = sm.group(1) if sm else None
+    done: set[int] = set()
+
+    def cell_xml(rnum: int, style: str | None, value: str) -> str:
+        s = f' s="{style}"' if style else ""
+        return f'<c r="{col}{rnum}"{s}><v>{value}</v></c>'
+
+    def patch_row(m):
+        rowxml = m.group(0)
+        rnum = int(re.search(r'\br="(\d+)"', rowxml[: rowxml.index(">") + 1]).group(1))
+        if rnum not in targets:
+            return rowxml
+        done.add(rnum)
+        if "</row>" not in rowxml:                       # self-closing <row .../>
+            head, body = rowxml[:-2].rstrip() + ">", ""
+        else:
+            i = rowxml.index(">")
+            head, body = rowxml[: i + 1], rowxml[i + 1: -len("</row>")]
+        for cm in re.finditer(r"<c\b[^>]*?(?:/>|>.*?</c>)", body, re.S):
+            c = cm.group(0)
+            ref = re.search(r'\br="([A-Z]+)\d+"', c).group(1)
+            if ref == col:                               # replace the existing cell, keep its style
+                st_ = re.search(r'\bs="(\d+)"', c[: c.index(">") + 1])
+                body = body[: cm.start()] + cell_xml(rnum, st_.group(1) if st_ else default_s, targets[rnum]) + body[cm.end():]
+                return head + body + "</row>"
+            if _col_idx(ref) > ci:                       # first cell to the right -> insert before it
+                body = body[: cm.start()] + cell_xml(rnum, default_s, targets[rnum]) + body[cm.start():]
+                return head + body + "</row>"
+        return head + body + cell_xml(rnum, default_s, targets[rnum]) + "</row>"
+
+    xml = re.sub(r"<row\b[^>]*?(?:/>|>.*?</row>)", patch_row, xml, flags=re.S)
+    for rnum in sorted(set(targets) - done):             # a row that has no <row> element at all
+        new = f'<row r="{rnum}">{cell_xml(rnum, default_s, targets[rnum])}</row>'
+        nxt = next((m for m in re.finditer(r'<row\b[^>]*?\br="(\d+)"', xml) if int(m.group(1)) > rnum), None)
+        pos = nxt.start() if nxt else xml.index("</sheetData>")
+        xml = xml[:pos] + new + xml[pos:]
+    return xml
+
+
+def _xlsx_write_plans(raw: bytes, plans: dict[str, str]):
+    """Write each invoice's Nexus plan number into the 'PACKING PLAN' column of the buyer's Excel, on every row of that
+    invoice (including the blank separator rows between its cartons, like the sheet already does).
+    Returns (new_xlsx_bytes, report_rows, error)."""
+    import zipfile
+    try:
+        wb = load_workbook(io.BytesIO(raw), data_only=True)
+    except Exception as e:  # noqa: BLE001
+        return b"", [], f"Excel could not be read: {e}"
+    hit = None
+    for si, ws in enumerate(wb.worksheets):
+        for n, row in enumerate(ws.iter_rows(min_row=1, max_row=15, values_only=True), start=1):
+            names = [_norm(c) for c in row]
+            if "invno" in names and "ponumber" in names:
+                hit = (si, ws, n, names.index("invno") + 1, names.index("packingplan") + 1 if "packingplan" in names else 0)
+                break
+        if hit:
+            break
+    if not hit:
+        return b"", [], "No header row with 'Inv No.' and 'PO Number' found."
+    si, ws, hrow, c_inv, c_plan = hit
+    if not c_plan:
+        return b"", [], "The sheet has no 'PACKING PLAN' column."
+    blocks: dict[str, list[int]] = {}
+    for r in range(hrow + 1, ws.max_row + 1):
+        inv = _cell(ws.cell(r, c_inv).value)
+        if inv:
+            b = blocks.setdefault(inv, [r, r])
+            b[1] = r
+    targets: dict[int, str] = {}
+    report = []
+    for inv, plan in plans.items():
+        if inv not in blocks:
+            report.append({"invoice": inv, "plan": plan, "rows": 0, "note": "invoice not found in the Excel"})
+            continue
+        a, b = blocks[inv]
+        rows = [r for r in range(a, b + 1) if not _cell(ws.cell(r, c_inv).value) or _cell(ws.cell(r, c_inv).value) == inv]
+        old = {_cell(ws.cell(r, c_plan).value) for r in rows} - {""}
+        for r in rows:
+            targets[r] = plan
+        note = "written" if not old or old == {plan} else f"replaced {', '.join(sorted(old))}"
+        if old == {plan}:
+            note = "already there"
+        report.append({"invoice": inv, "plan": plan, "rows": len(rows), "note": note})
+    if not targets:
+        return b"", report, "None of the invoices was found in the Excel."
+    zin = zipfile.ZipFile(io.BytesIO(raw))
+    sheet_part = _xlsx_sheet_path(zin, si)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == sheet_part:
+                data = _patch_plan_cells(data.decode("utf-8"), _col_letters(c_plan), targets).encode("utf-8")
+            zout.writestr(item, data)
+    return out.getvalue(), report, ""
+
+
 HISTORY_FILE = PK_DIR / "validate_history.json"
 _HIST_LOCK = threading.Lock()
 
@@ -688,6 +820,13 @@ class _ValRunner:
                 except Exception as e:  # noqa: BLE001
                     rc, last_err = 1, f"Could not start the robot: {e}"
                 secs = round(time.monotonic() - t0, 1)
+                try:
+                    lt = log_path.read_text("utf-8", errors="replace")
+                    pm = re.findall(r"PLAN_NUMBER=(\d{8,})", lt) or re.findall(r"Plan/Shipment:\s*(\d{8,})", lt)
+                    if pm:
+                        self._set(it, plan_no=pm[-1])
+                except Exception:  # noqa: BLE001
+                    pass
                 if self.stop_flag and rc != 0:
                     self._set(it, status="stopped", message="Stopped", seconds=secs)
                 elif rc == 3:
@@ -711,7 +850,7 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
-_VAL_RUNNER_VERSION = 3   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+_VAL_RUNNER_VERSION = 4   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
 
 
 @st.cache_resource
@@ -807,10 +946,10 @@ def _render_validate(other_busy: bool = False):
         key = f"{up.name}-{up.size}"
         if st.session_state.get("pk_v_key") != key:
             rows, err = _read_validate_list(up.getvalue())
-            st.session_state.update(pk_v_key=key, pk_v_rows=rows, pk_v_err=err)
+            st.session_state.update(pk_v_key=key, pk_v_rows=rows, pk_v_err=err, pk_v_raw=up.getvalue(), pk_v_name=up.name)
             st.session_state.pop("pk_v_pending", None)
     else:
-        for k in ("pk_v_key", "pk_v_rows", "pk_v_err"):
+        for k in ("pk_v_key", "pk_v_rows", "pk_v_err", "pk_v_raw", "pk_v_name", "pk_v_xl_key", "pk_v_xl"):
             st.session_state.pop(k, None)
 
     items: list[dict] = []
@@ -900,7 +1039,7 @@ def _render_validate(other_busy: bool = False):
         st.progress(sum(i["status"] in ("done", "failed", "stopped", "skipped") for i in view) / len(view),
                     text=f"{n_done} done · {sum(i['status'] == 'skipped' for i in view)} skipped · "
                          f"{sum(i['status'] == 'failed' for i in view)} failed · {len(view)} total")
-        st.dataframe(pd.DataFrame([{"invoice": i["invoice"], "PO": i["po"], "plan": i["plan"],
+        st.dataframe(pd.DataFrame([{"invoice": i["invoice"], "PO": i["po"], "plan": i.get("plan_no") or i["plan"],
                                     "status": VAL_ICON.get(i["status"], i["status"]), "seconds": i["seconds"],
                                     "message": i["message"]} for i in view]),
                      hide_index=True, use_container_width=True)
@@ -919,6 +1058,22 @@ def _render_validate(other_busy: bool = False):
                     z.write(f, f.name)
             st.download_button(f"⬇ Download {len(files)} PDF(s) (.zip)", buf.getvalue(), "packing_plans.zip",
                                "application/zip", key="pk_v_zip")
+    raw_xl = st.session_state.get("pk_v_raw")
+    plans = {i["invoice"]: i["plan_no"] for i in view if i["status"] == "done" and i.get("plan_no")}
+    if raw_xl and plans and not running:
+        ck = (st.session_state.get("pk_v_key"), tuple(sorted(plans.items())))
+        if st.session_state.get("pk_v_xl_key") != ck:
+            st.session_state.update(pk_v_xl_key=ck, pk_v_xl=_xlsx_write_plans(raw_xl, plans))
+        xl_bytes, xl_rep, xl_err = st.session_state["pk_v_xl"]
+        st.subheader("Packing Plan numbers → Excel")
+        if xl_err:
+            st.error(xl_err)
+        else:
+            st.dataframe(pd.DataFrame(xl_rep), hide_index=True, use_container_width=True)
+            st.download_button("⬇ Download Excel with the Packing Plan numbers", xl_bytes,
+                               st.session_state.get("pk_v_name") or "packing_plan.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="pk_v_xl_dl",
+                               help="Same file as you uploaded - only the PACKING PLAN column is filled for the invoices that ran OK.")
     if running:
         time.sleep(1.5)
         st.rerun()
