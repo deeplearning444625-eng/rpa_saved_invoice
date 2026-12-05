@@ -12,9 +12,11 @@ app_streamlit.py uses:
 """
 import hashlib
 import importlib.util
+import io
 import os
 import re
 import sys
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -223,12 +225,27 @@ def _progress_panel():
                    "do not book that invoice again.")
 
 
+@st.cache_data(show_spinner=False)
+def _zip_pdfs(sig):
+    """sig = ((path, mtime), ...): the zip is rebuilt only when a PDF is added or changed."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for path, _mt in sig:
+            z.write(path, arcname=Path(path).name)
+    return buf.getvalue()
+
+
 @st.fragment(run_every=5)
 def _pdf_panel():
-    files = sorted(PDF_DIR.glob("*.pdf"), key=lambda f: -f.stat().st_mtime)[:8] if PDF_DIR.exists() else []
+    all_files = sorted(PDF_DIR.glob("*.pdf"), key=lambda f: -f.stat().st_mtime) if PDF_DIR.exists() else []
+    files = all_files[:8]
     if not files:
         return
-    with st.expander(f"📄 Saved booking PDFs ({len(files)} latest)"):
+    with st.expander(f"📄 Saved booking PDFs ({len(files)} latest of {len(all_files)})", expanded=True):
+        sig = tuple((str(f), f.stat().st_mtime) for f in all_files)
+        st.download_button(f"⬇ Download all ({len(all_files)} PDFs, .zip)", _zip_pdfs(sig),
+                           file_name=f"booking_pdfs_{datetime.now():%Y%m%d_%H%M}.zip", mime="application/zip",
+                           type="primary", key="bk_dl_all", use_container_width=True)
         for f in files:
             a, b = st.columns([3, 1])
             a.write(f"{f.name}  ·  {f.stat().st_size / 1024:,.0f} KB  ·  {_fmt_time(f.stat().st_mtime)}")
