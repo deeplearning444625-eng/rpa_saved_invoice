@@ -716,12 +716,22 @@ def _hist_load() -> dict:
         return {}
 
 
-def _hist_add(invoice: str, status: str, mode: str) -> None:
-    """Remember that an invoice was run (so the UI can ask before running it again)."""
+def _plan_from_log(bk, invoice: str) -> str:
+    """Packing Plan number the robot opened for this invoice (PLAN_NUMBER=... or 'Plan/Shipment: ...' in its log)."""
+    try:
+        lt = (bk.JOB_LOGS / f"validate_{_safe(invoice)}.log").read_text("utf-8", errors="replace")
+        pm = re.findall(r"PLAN_NUMBER=(\d{8,})", lt) or re.findall(r"Plan/Shipment:\s*(\d{8,})", lt)
+        return pm[-1] if pm else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _hist_add(invoice: str, status: str, mode: str, plan: str = "") -> None:
+    """Remember that an invoice was run (so the UI can ask before running it again) and its Packing Plan number."""
     import json
     with _HIST_LOCK:
         h = _hist_load()
-        h[invoice] = {"when": datetime.now().strftime("%Y-%m-%d %H:%M"), "status": status, "mode": mode}
+        h[invoice] = {"when": datetime.now().strftime("%Y-%m-%d %H:%M"), "status": status, "mode": mode, "plan": plan}
         try:
             HISTORY_FILE.write_text(json.dumps(h, ensure_ascii=False, indent=1), "utf-8")
         except Exception:  # noqa: BLE001
@@ -732,12 +742,12 @@ def _last_run(bk, invoice: str) -> dict | None:
     """Earlier successful run of this invoice: from the history file, else from an old robot log that finished OK."""
     h = _hist_load().get(invoice)
     if h and h.get("status") == "done":
-        return h
+        return dict(h, plan=h.get("plan") or _plan_from_log(bk, invoice))
     lp = bk.JOB_LOGS / f"validate_{_safe(invoice)}.log"
     try:
         if lp.exists() and "All steps completed" in lp.read_text("utf-8", errors="replace"):
             return {"when": datetime.fromtimestamp(lp.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
-                    "status": "done", "mode": "earlier run"}
+                    "status": "done", "mode": "earlier run", "plan": _plan_from_log(bk, invoice)}
     except Exception:  # noqa: BLE001
         pass
     return None
@@ -839,7 +849,7 @@ class _ValRunner:
                         if pdf_dir:
                             msg += " + PDF"
                     self._set(it, status="done", seconds=secs, message=msg)
-                    _hist_add(it["invoice"], "done", msg)
+                    _hist_add(it["invoice"], "done", msg, it.get("plan_no", ""))
                 else:
                     self._set(it, status="failed", seconds=secs, message=(last_err or "See the log")[-300:])
         finally:
@@ -850,7 +860,7 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
-_VAL_RUNNER_VERSION = 4   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+_VAL_RUNNER_VERSION = 5   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
 
 
 @st.cache_resource
@@ -961,7 +971,7 @@ def _render_validate(other_busy: bool = False):
                    "want another one. Leave 'plan' empty to open the first plan with status New.")
         def _ran_txt(inv):
             lr = _last_run(bk, inv)
-            return f"✅ {lr['when']} ({lr['mode']})" if lr else ""
+            return (f"✅ {lr['when']} ({lr['mode']})" + (f" · plan {lr['plan']}" if lr.get("plan") else "")) if lr else ""
         df = pd.DataFrame([{"run": True, "invoice": r["invoice"], "already run": _ran_txt(r["invoice"]),
                             "POs": len(r["pos"]), "PO to search": r["pos"][0],
                             "plan": r["plan"]} for r in rows])
@@ -1059,7 +1069,13 @@ def _render_validate(other_busy: bool = False):
             st.download_button(f"⬇ Download {len(files)} PDF(s) (.zip)", buf.getvalue(), "packing_plans.zip",
                                "application/zip", key="pk_v_zip")
     raw_xl = st.session_state.get("pk_v_raw")
-    plans = {i["invoice"]: i["plan_no"] for i in view if i["status"] == "done" and i.get("plan_no")}
+    plans: dict[str, str] = {}
+    if raw_xl:
+        for r_ in st.session_state.get("pk_v_rows") or []:
+            lr_ = _last_run(bk, r_["invoice"])
+            if lr_ and lr_.get("plan"):
+                plans[r_["invoice"]] = lr_["plan"]
+    plans.update({i["invoice"]: i["plan_no"] for i in view if i["status"] == "done" and i.get("plan_no")})
     if raw_xl and plans and not running:
         ck = (st.session_state.get("pk_v_key"), tuple(sorted(plans.items())))
         if st.session_state.get("pk_v_xl_key") != ck:
@@ -1070,6 +1086,18 @@ def _render_validate(other_busy: bool = False):
             st.error(xl_err)
         else:
             st.dataframe(pd.DataFrame(xl_rep), hide_index=True, use_container_width=True)
+            pdf_dir_ = (st.session_state.get("pk_v_pdfdir") or "").strip()
+            if pdf_dir_ and st.session_state.get("pk_v_xl_saved") != ck:       # also keep a copy next to the PDFs
+                try:
+                    Path(pdf_dir_).mkdir(parents=True, exist_ok=True)
+                    dest = Path(pdf_dir_) / (st.session_state.get("pk_v_name") or "packing_plan.xlsx")
+                    dest.write_bytes(xl_bytes)
+                    st.session_state["pk_v_xl_saved"] = ck
+                    st.session_state["pk_v_xl_dest"] = str(dest)
+                except Exception:  # noqa: BLE001
+                    pass
+            if st.session_state.get("pk_v_xl_saved") == ck and st.session_state.get("pk_v_xl_dest"):
+                st.caption(f"Copy saved with the PDFs: `{st.session_state['pk_v_xl_dest']}`")
             st.download_button("⬇ Download Excel with the Packing Plan numbers", xl_bytes,
                                st.session_state.get("pk_v_name") or "packing_plan.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="pk_v_xl_dl",
