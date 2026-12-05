@@ -5,8 +5,16 @@ turns into Approve, click Approve.
 Runs AFTER the Preview step (the page must show the Packing Plan - Preview toolbar:
 Links | Validate | Cancel | Edit | Refresh Order | Excel | Print / PDF).
 Safe to run again: if the plan is already validated (Approve is showing) Validate is skipped.
+
+Optional PDF (main.py sets pdf_dir / pdf_name / pdf_only): after Validate/Approve the robot clicks
+Print / PDF > Print This Page and saves the page as <pdf_dir>/<pdf_name>.pdf. With pdf_only it skips
+Validate/Approve and only saves the PDF (for plans that are already approved).
 """
 from __future__ import annotations
+
+import base64
+import re
+from pathlib import Path
 
 from core.step import Step
 
@@ -26,6 +34,9 @@ def _btn(text: str) -> list[str]:
 class ValidateApproveStep(Step):
     name = "validate_approve"
     approve = True     # main.py sets this to False for "validate only" runs (--flow validate without --approve)
+    pdf_dir = None     # main.py: folder -> also save the Packing Plan as PDF
+    pdf_name = ""      # main.py: file name (invoice no.)
+    pdf_only = False   # main.py: True -> skip Validate/Approve, only save the PDF
 
     VALIDATE = _btn("Validate")
     APPROVE = _btn("Approve")
@@ -52,9 +63,75 @@ class ValidateApproveStep(Step):
             waited += 500
         return False
 
+    # ---- 9. Print / PDF > Print This Page > PDF file ---------------------
+    def _save_pdf(self) -> None:
+        try:
+            self._save_pdf_inner()
+        except Exception as e:
+            raise RuntimeError(f"PDF step failed: {e}") from None
+
+    def _save_pdf_inner(self) -> None:
+        out_dir = Path(self.pdf_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", self.pdf_name or "packing_plan")
+        out = out_dir / f"{safe}.pdf"
+        ctx = self.page.context
+
+        with self.timed("save_pdf"):
+            # never let the browser open its own print dialog - we build the PDF ourselves
+            ctx.add_init_script("window.print = () => {}")
+            try:
+                self.page.evaluate("window.print = () => {}")
+            except Exception:
+                pass
+
+            menu = self.first_visible(
+                ['button:has-text("Print / PDF")', 'a:has-text("Print / PDF")', '[role="button"]:has-text("Print / PDF")'],
+                timeout=20000)
+            self.log.info("Step 9: Print / PDF > Print This Page")
+            menu.click()
+            item = self.first_visible(
+                ['a:text-is("Print This Page")', 'li:text-is("Print This Page")', ':text-is("Print This Page")'],
+                timeout=10000)
+
+            target = self.page
+            try:
+                with ctx.expect_page(timeout=15000) as info:    # "Print This Page" normally opens a new tab
+                    item.click()
+                target = info.value
+                target.wait_for_load_state("load")
+                target.wait_for_timeout(1500)
+            except Exception:
+                self.log.info("No new tab opened - printing the current page")
+
+            try:
+                try:
+                    target.pdf(path=str(out), format="A4", print_background=True)
+                except Exception as e1:
+                    try:   # fallback: Chrome DevTools protocol
+                        cdp = ctx.new_cdp_session(target)
+                        data = cdp.send("Page.printToPDF", {"printBackground": True, "paperWidth": 8.27, "paperHeight": 11.69})
+                        out.write_bytes(base64.b64decode(data["data"]))
+                    except Exception:
+                        raise RuntimeError(f"Could not create the PDF ({e1}). Run the robot headless.") from None
+            finally:
+                if target is not self.page:
+                    try:
+                        target.close()
+                    except Exception:
+                        pass
+
+        if not out.exists() or out.stat().st_size < 1000:
+            raise RuntimeError(f"PDF was not created or is empty: {out}")
+        self.log.info(f"Packing Plan PDF saved: {out}")
+
     def run(self) -> None:
         # a confirm box ("Are you sure?") may follow a click - accept it and log it
         self.page.on("dialog", lambda d: (self.log.info(f"Nexus dialog: {d.message!r} - accepted"), d.accept()))
+
+        if self.pdf_only:        # plan already validated/approved: only save the PDF
+            self._save_pdf()
+            return
 
         # ---- 7. Validate -------------------------------------------------
         if self._visible(self.APPROVE):
@@ -74,6 +151,8 @@ class ValidateApproveStep(Step):
 
         if not self.approve:
             self.log.info("Packing Plan validated (Approve not requested - left for you)")
+            if self.pdf_dir:
+                self._save_pdf()
             return
 
         # ---- 8. Approve --------------------------------------------------
@@ -89,3 +168,5 @@ class ValidateApproveStep(Step):
                 raise RuntimeError("Approve was clicked but the button is still there - the plan was NOT approved.\n"
                                    f"{self.page_text(600)}")
         self.log.info("Packing Plan validated and approved")
+        if self.pdf_dir:
+            self._save_pdf()
