@@ -209,8 +209,14 @@ def _progress_panel():
     else:
         (st.success if not failed else st.error)(
             "Finished - all rows done." if not failed else f"Finished - {failed} row(s) failed, see the table.")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("✅ Done", sum(r["state"] == "done" for r in rows))
+    m2.metric("❌ Failed", failed)
+    m3.metric("⏭ Skipped", sum(r["state"] == "skipped" for r in rows))
+    m4.metric("⏳ Waiting", sum(r["state"] in ("waiting", "running") for r in rows))
     st.dataframe([_row_result(D, i, r) for i, r in enumerate(rows, 1)], hide_index=True, use_container_width=True,
                  column_config={"#": st.column_config.NumberColumn(width="small"),
+                                "Result": st.column_config.TextColumn(width="medium"),
                                 "Note": st.column_config.TextColumn(width="large")})
     if any(_row_result(D, i, r)["Result"].startswith("⚠") for i, r in enumerate(rows, 1)):
         st.caption("⚠ = the booking was submitted in Nexus but its PDF could not be saved: check it in Nexus, "
@@ -288,7 +294,7 @@ def render_booking(other_busy=False):
     block_reasons = [(bool(missing), "settings missing: " + ", ".join(missing)),
                      (other_busy, "another robot is running")]
 
-    left, right = st.columns([1.7, 1], gap="large")
+    left, right = st.columns([2.2, 1], gap="large")
 
     # ================================================================ left: inputs
     with left:
@@ -363,6 +369,7 @@ def render_booking(other_busy=False):
                     by_inv = {j["invoice"]: j for j in jobs}
 
                     # ---- 2 · options
+                    st.divider()
                     st.subheader("2 · Options")
                     o1, o2 = st.columns(2)
                     load_type = o1.text_input("Shipment load type", "LCL", key="bk_pp_load")
@@ -377,12 +384,14 @@ def render_booking(other_busy=False):
                     save_pdf = o1.toggle("Save the booking PDF after Submit", value=False, key="bk_pp_pdf",
                                          help="Saved in rpa_booking/pdfs as <invoice>_<booking no>.pdf and listed on the "
                                               "right with a Download button.")
-                    allow_nc = o2.toggle("Run invoices whose GPS Customer No. is not in the consignee file", value=True,
+                    allow_nc = o2.toggle("Run invoices with no consignee (comment = Inv No. only)", value=True,
                                          key="bk_pp_allow_nc",
-                                         help="On: such an invoice can run and its comment box is only the Inv No. "
-                                              "(no consignee address). Off: it is skipped, as before.")
+                                         help="Applies to an invoice whose GPS Customer No. is not in the consignee file. "
+                                              "On: it can run and its Nexus comment box is only the Inv No. "
+                                              "Off: it is skipped.")
 
                     # ---- 3 · check
+                    st.divider()
                     st.subheader("3 · Check the invoices")
                     summary_box = st.container()                    # filled below, once the ticked rows are known
                     key_src = raw + b"".join(f.getvalue() for f in (up_cons or []))
@@ -413,19 +422,34 @@ def render_booking(other_busy=False):
                         return "" if _nc(j) else _raw(j)
 
                     probs = {j["invoice"]: _problem(eff(j)) for j in jobs}
+                    def _status(j):
+                        if probs[j["invoice"]]:
+                            return "⚠️ Fix needed"
+                        return "ℹ️ Ready (no consignee)" if _nc(eff(j)) else "✅ Ready"
+
+                    def _row_note(j):
+                        if probs[j["invoice"]]:
+                            return probs[j["invoice"]]
+                        return "No consignee address - the comment box will be the Inv No. only" if _nc(eff(j)) else ""
+
                     table = pd.DataFrame([dict(
                         run=(mode == "ready" and not probs[j["invoice"]]),
-                        status=(("✅ Ready · comment = Inv No. only" if _nc(eff(j)) else "✅ Ready") if not probs[j["invoice"]]
-                                else "⚠ " + probs[j["invoice"]]),
+                        status=_status(j),
                         invoice=j["invoice"], plan_ref=eff(j)["plan_ref"], date=eff(j)["date"], season=eff(j)["season"],
-                        pos=len(j["po_map"]), pcs=j["pcs"]) for j in jobs])
-                    st.caption("Tick **Run** for the invoices to book. Packing plan, date and season can be edited here.")
+                        pos=len(j["po_map"]), pcs=j["pcs"], note=_row_note(j)) for j in jobs])
+                    n_fix = sum(bool(v) for v in probs.values())
+                    n_nc = sum(1 for j in jobs if not probs[j["invoice"]] and _nc(eff(j)))
+                    st.markdown(f"**{len(jobs)}** invoices  ·  ✅ **{len(jobs) - n_fix - n_nc}** ready  ·  "
+                                f"ℹ️ **{n_nc}** ready without consignee  ·  ⚠️ **{n_fix}** need a fix")
+                    st.caption("Tick **Run** for the invoices to book. Packing plan, date and season can be edited here. "
+                               "The reason for a ⚠️ or ℹ️ is in the **Note** column.")
                     edited = st.data_editor(
                         table, hide_index=True, use_container_width=True,
-                        disabled=["status", "invoice", "pos", "pcs"],
+                        disabled=["status", "invoice", "pos", "pcs", "note"],
                         key=f"bk_pp_table_{pp_key}_{st.session_state['bk_pp_ver']}",
                         column_config={"run": st.column_config.CheckboxColumn("Run", width="small"),
                                        "status": st.column_config.TextColumn("Status", width="medium"),
+                                       "note": st.column_config.TextColumn("Note", width="large"),
                                        "invoice": st.column_config.TextColumn("Inv No.", width="small"),
                                        "plan_ref": st.column_config.TextColumn("Packing plan", width="medium"),
                                        "date": st.column_config.TextColumn("Cargo ready", width="small",
@@ -486,10 +510,16 @@ def render_booking(other_busy=False):
                                    + "  ·  GPS Customer No.: " + (", ".join(by_inv[pick]["customers"]) or "-"))
 
                     # ---- 4 · run
+                    st.divider()
                     st.subheader("4 · Run")
                     if submit:
-                        st.warning("This robot **creates and submits** real bookings in Infor Nexus. Test one invoice "
-                                   "first (untick the others), or switch Submit off to stop at the Preview page.")
+                        st.warning("**Real bookings.** This robot creates and submits bookings in Infor Nexus. "
+                                   "Test one invoice first (untick the others), or switch Submit off to stop at "
+                                   "the Preview page.")
+                    else:
+                        st.info("Submit is **off**: the robot stops at the Preview page and you submit by hand.")
+                    st.markdown(f"Will book **{len(ready)}** invoice(s)  ·  **{sum(len(j['po_map']) for j in ready)}** "
+                                f"PO(s)  ·  **{sum(j['pcs'] for j in ready)}** pcs")
                     stop_fail = st.checkbox("Stop at the first failed invoice", value=True, key="bk_pp_stop")
                     if st.button(f"▶ Run {len(ready)} invoice(s)" + ("" if submit else " (stop at Preview)"),
                                  type="primary", key="bk_pp_run", disabled=not ready or blocked):
