@@ -18,20 +18,33 @@ def hash_password(password: str, iterations: int = 200_000) -> str:
 
 
 def verify_password(password: str, stored: str) -> bool:
-    try:
-        iterations, salt, dk = stored.split("$")
-        test = hashlib.pbkdf2_hmac(
-            "sha256", password.encode(), base64.b64decode(salt), int(iterations)
-        )
-        return hmac.compare_digest(test, base64.b64decode(dk))
-    except Exception:
-        return False
+    stored = str(stored)
+    parts = stored.split("$")
+    # Hashed format: iterations$salt$hash
+    if len(parts) == 3 and parts[0].isdigit():
+        try:
+            iterations, salt, dk = parts
+            test = hashlib.pbkdf2_hmac(
+                "sha256", password.encode(), base64.b64decode(salt), int(iterations)
+            )
+            return hmac.compare_digest(test, base64.b64decode(dk))
+        except Exception:
+            return False
+    # Otherwise treat the stored value as a plain-text password (Secrets only)
+    return hmac.compare_digest(password.encode(), stored.encode())
 
 
 def load_users() -> dict:
+    """Users come from Streamlit Secrets ([auth_users]) and/or users.json."""
+    users = {}
     if USERS_FILE.exists():
-        return json.loads(USERS_FILE.read_text("utf-8"))
-    return {}
+        users.update(json.loads(USERS_FILE.read_text("utf-8")))
+    try:
+        if "auth_users" in st.secrets:
+            users.update({str(k): str(v) for k, v in st.secrets["auth_users"].items()})
+    except Exception:
+        pass  # no secrets file / not on Streamlit Cloud
+    return users
 
 
 def require_login():
@@ -47,7 +60,7 @@ def require_login():
     st.title("🔐 Login")
 
     if not load_users():
-        st.warning("No users found. Run `python add_user.py <username>` first.")
+        st.warning("No users configured. Add [auth_users] in App settings > Secrets, or run add_user.py.")
 
     with st.form("login_form"):
         username = st.text_input("Username")
