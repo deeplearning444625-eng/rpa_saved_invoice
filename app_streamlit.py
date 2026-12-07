@@ -51,6 +51,10 @@ O_RESULTS_CSV = BASE / "orders_results.csv"            # written by orders_step.
 
 st.set_page_config(page_title="Nexus Invoice PDF Robot", page_icon="🧾", layout="wide")
 
+# ---- Login gate: nothing below runs until the user signs in ----
+from auth import require_login
+require_login()
+
 # On Streamlit Cloud the credentials come from Secrets instead of a .env file
 try:
     for _k in ("NEXUS_USER", "NEXUS_PASS", "NEXUS_URL", "NEXUS_ACCESS_CODE",
