@@ -247,6 +247,10 @@ def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool):
                 log.info(f"[bold yellow]{done_n}/{len(cartons)} carton(s) done - next attempt continues the same "
                          f"Packing Plan from the next carton[/bold yellow]")
             else:
+                if done_n:   # a full restart would pack carton 1.. again inside a NEW Packing Plan = duplicates in Nexus
+                    log.warning(f"{done_n}/{len(cartons)} carton(s) are already packed - NOT restarting from carton 1 "
+                                "(it would create a duplicate Packing Plan). Check the plan in Nexus, then re-queue.")
+                    break
                 if resume:
                     log.warning("Resume did not work - falling back to a full restart with all cartons")
                 resume = False
