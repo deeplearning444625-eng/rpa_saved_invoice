@@ -814,14 +814,71 @@ class ItemPackingStep(Step):
         return fmt(nnw), fmt(nw), fmt(gw), fmt(tare)
 
     def _prop_cell(self, name: str):
-        """Value cell of a row in the Edit panel's Name/Value grid (the popup is last in the DOM)."""
-        return self.last_visible(
-            [f"xpath=//*[normalize-space(text())='{name}']/ancestor::tr[1]/td[last()]"], timeout=15000)
+        """Value cell of a row in the Edit panel's Name/Value grid.
+        Nexus keeps the Edit Packages windows of EARLIER cartons in the page (hidden far off screen, which Playwright
+        still calls 'visible'). 'The last visible one' then can be such an old copy -> click: 'element is outside
+        of the viewport' (job_118, carton 4). So: of all matches take the LAST one whose centre is on screen."""
+        sel = f"xpath=//*[normalize-space(text())='{name}']/ancestor::tr[1]/td[last()]"
+        end = time.time() + 15
+        while time.time() < end:
+            for frame in self.page.frames:
+                try:
+                    vw, vh = frame.evaluate("[window.innerWidth, window.innerHeight]")
+                    loc = frame.locator(sel)
+                    best = None
+                    for i in range(min(loc.count(), 30)):
+                        el = loc.nth(i)
+                        if not el.is_visible():
+                            continue
+                        bb = el.bounding_box()
+                        if bb and 0 <= bb["x"] + bb["width"] / 2 <= vw and 0 <= bb["y"] + bb["height"] / 2 <= vh:
+                            best = el
+                    if best is not None:
+                        return best
+                except Exception:
+                    continue
+            self.page.wait_for_timeout(250)
+        self.log.warning(f"    no '{name}' cell is on screen - using the last visible one (may be off screen)")
+        return self.last_visible([sel], timeout=15000)
+
+    _JS_COVER = """e => { const r = e.getBoundingClientRect();
+        const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return t ? (t.tagName + '.' + (t.className || '') + ' | ' + (t.innerText || '').trim().slice(0, 60)) : 'nothing at that point'; }"""
+
+    def _wait_mask_gone(self, timeout_ms: int = 10000) -> None:
+        """Only real loading masks (NOT .x-shadow: an open window always has one)."""
+        end = time.time() + timeout_ms / 1000
+        while time.time() < end and self._now([".ext-el-mask", ".x-mask", ".x-mask-msg"]):
+            self.page.wait_for_timeout(200)
+
+    def _click_prop_cell(self, name: str) -> None:
+        """Click a value cell of the Edit panel. Short tries (8 s, not Playwright's 30 s) after a mask check; when a
+        click fails the log names the element that covers the cell, so the real cause is visible."""
+        last = None
+        for attempt in (1, 2, 3):
+            self._wait_mask_gone(10000)
+            cell = self._prop_cell(name)
+            try:
+                cell.scroll_into_view_if_needed(timeout=3000)
+                cell.click(timeout=8000)
+                return
+            except Exception as e:  # noqa: BLE001
+                last = e
+                try:
+                    cover = cell.evaluate(self._JS_COVER)
+                except Exception:
+                    cover = "?"
+                self.log.warning(f"    click '{name}' attempt {attempt}/3 failed: {str(e).splitlines()[0][:120]} "
+                                 f"| on top of it: {cover}")
+                self.page.wait_for_timeout(1000)
+        raise RuntimeError(f"Could not click '{name}' in the Edit Packages window: {str(last).splitlines()[0][:200]}")
 
     def _set_prop(self, name: str, value: str) -> None:
         for attempt in range(2):
-            cell = self._prop_cell(name)
-            cell.dblclick() if attempt else cell.click()
+            if attempt:
+                self._prop_cell(name).dblclick()
+            else:
+                self._click_prop_cell(name)
             self.page.wait_for_timeout(300)
             self.page.keyboard.press("Control+A")      # remove the old number
             self.page.keyboard.type(value, delay=40)
@@ -853,7 +910,7 @@ class ItemPackingStep(Step):
                 raise RuntimeError("Could not expand the right panel.\n" + self.dump_inputs())
 
         self.log.info("15/23 Weight UOM > Kilograms")
-        self._prop_cell("Weight UOM").click()
+        self._click_prop_cell("Weight UOM")
         kg = re.compile(r"^\s*Kilograms\s*$", re.I)
         opt = self._find_option(kg, 1500)
         if opt is None:  # the list did not open by itself - use the arrow
