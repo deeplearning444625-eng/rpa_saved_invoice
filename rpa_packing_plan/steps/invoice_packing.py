@@ -158,7 +158,7 @@ class InvoicePackingStep(ItemPackingStep):
         """Order Selection (Next > Next) can be slow, and the page after it may still be loading. Wait until the
         Item Packing page is really open before pack_carton looks for its fields. If it never opens, say which
         page the bot is on instead of the vague 'No visible element for textarea'."""
-        end = time.time() + timeout_s
+        end = time.time() + self._t(timeout_s * 1000) / 1000   # x slow factor
         while time.time() < end:
             try:
                 self.ensure_active()
