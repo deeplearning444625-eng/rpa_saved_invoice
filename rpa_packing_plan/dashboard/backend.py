@@ -295,6 +295,31 @@ def base_invoice(inv: str) -> str:
     return PART_RE.sub("", inv or "")
 
 
+def lines_to_text(lines) -> str:
+    """{'4502480858': ['10','20']} -> '4502480858:10+20' (several POs separated by ';'). Strings pass through."""
+    if not lines:
+        return ""
+    if isinstance(lines, str):
+        return lines.strip()
+    return ";".join(f"{po}:{'+'.join(str(x) for x in ls)}" for po, ls in dict(lines).items() if ls)
+
+
+def text_to_lines(text) -> dict:
+    """'4502480858:10+20+30;4502480859:10' -> {'4502480858': ['10','20','30'], '4502480859': ['10']} (dict passes through)."""
+    if not text:
+        return {}
+    if isinstance(text, dict):
+        return {str(po): [str(x) for x in ls] for po, ls in text.items() if ls}
+    out = {}
+    for part in re.split(r"[;\s]+", str(text).strip()):
+        if ":" in part:
+            po, ls = part.split(":", 1)
+            nums = [re.sub(r"\D", "", x).lstrip("0") or "0" for x in re.split(r"[+,|]+", ls) if re.sub(r"\D", "", x)]
+            if po.strip() and nums:
+                out[po.strip()] = nums
+    return out
+
+
 def split_cartons_two(cartons: list[dict]) -> list[list[dict]]:
     """EXACTLY 2 parts, as even as possible by unique POs. A carton is never cut; cartons that share a PO
     (directly or through a chain) are glued into one block that stays in one part. Returns [] if it cannot be split."""
@@ -359,6 +384,13 @@ def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
                 "no": no, "pos": [p for p in re.split(r"[,\s;]+", r["po"]) if p], "pkg": r["pkg"].strip(),
                 "nw": r["nw"] or _fnum(DEFAULT_NW), "gw": r["gw"] or _fnum(DEFAULT_GW), "qty": r.get("qty", ""),
             })
+            ln = text_to_lines(r.get("lines"))      # PO lines of a PO that is split over 2+ cartons (optional)
+            if ln:
+                stray = [p for p in ln if p not in cartons[-1]["pos"]]
+                if stray:
+                    errs.append(f"Carton {no}: PO lines given for {', '.join(stray)}, which is not a PO of this carton")
+                else:
+                    cartons[-1]["lines"] = ln
         pos = list(dict.fromkeys(p for c in cartons for p in c["pos"]))
         customer = ", ".join(dict.fromkeys(v for v in (clean_cell(r.get("customer")) for r in g) if v))
         country = ", ".join(dict.fromkeys(v.upper() for v in (clean_cell(r.get("country")) for r in g) if v))
@@ -413,6 +445,7 @@ COLUMNS = [
     ("gw", "Gross Weight (kg)", ["grossweight", "grossweightkg", "gw", "gross"]),
     ("customer", "Customer Code (optional)", ["customercode", "customer", "customerno", "customernumber", "gpscustomernumber", "gpscustomer"]),
     ("country", "Country (optional)", ["country", "countryname"]),
+    ("lines", "PO Lines (optional)", ["polines", "poline"]),
 ]
 for _k, _t, _al in COLUMNS:  # the exact title must always match too
     _al.append(re.sub(r"[^a-z0-9]", "", _t.lower()))
@@ -444,7 +477,7 @@ def build_template(rows: list[dict] | None = None) -> bytes:
     col = {k: i for i, (k, _t) in enumerate(heads, 1)}
     last = max(501, len(rows or []) + 1)
     for r in range(2, last + 1):
-        for k in ("invoice", "carton", "po", "customer"):
+        for k in ("invoice", "carton", "po", "customer", "lines"):
             ws.cell(row=r, column=col[k]).number_format = "@"  # long numbers / leading zeros (000035) stay text
         for k in ("nw", "gw"):
             ws.cell(row=r, column=col[k]).number_format = "0.0##"
@@ -456,6 +489,8 @@ def build_template(rows: list[dict] | None = None) -> bytes:
     for i, row in enumerate(rows or [], 2):
         for k, _t in heads:
             v = row.get(k, "")
+            if k == "lines":
+                v = lines_to_text(v)
             if k in ("nw", "gw") and v not in ("", None):
                 v = float(v)
             ws.cell(row=i, column=col[k], value=None if v == "" else v)
@@ -472,6 +507,8 @@ def build_template(rows: list[dict] | None = None) -> bytes:
         ("Net Weight (kg) - optional, default 0.2. Net Net Weight is always set to the same value.", False),
         ("Gross Weight (kg) - optional, default 0.8. Must be bigger than the net weight.", False),
         ("Customer Code / Country - optional, shown on the dashboard only (copied from 'Gps Customer Number' and 'COUNTRY' of the buyer's packing plan). The robot does not use them.", False),
+        ("PO Lines - optional. Only when ONE PO is split over 2+ cartons: the lines of that PO in THIS carton, e.g. 4502480858:10+20+30 "
+         "(several POs: 4502480858:10+20;4502480859:30). The robot then ticks those PO lines instead of the whole PO.", False),
         ("", False),
         ("One row = one carton. Rows of the same invoice are packed top to bottom. Empty rows are ignored.", False),
         ("Grey columns (Qty, Carton Size, Check) are information only and are ignored on upload.", False),
