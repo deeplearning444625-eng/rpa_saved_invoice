@@ -49,6 +49,34 @@ def _lines_of(raw) -> dict:
     return out
 
 
+def group_cartons(cartons: list) -> list:
+    """Cartons that share a PO (1 PO split over 2+ cartons) are put NEXT TO EACH OTHER, so the loop packs them
+    together on the same Item Packing page (no Order Selection between them). Pure function, stable:
+    groups keep the order of their first carton, cartons inside a group keep the file order, and carton 1 stays
+    carton 1 (the POs selected before this step belong to it). Cartons without any PO-link stay as they are."""
+    n = len(cartons)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    seen: dict[str, int] = {}
+    for i, c in enumerate(cartons):
+        for p in {p for p in c["pos"] if p}:
+            if p in seen:
+                parent[find(i)] = find(seen[p])
+            else:
+                seen[p] = i
+    groups: dict[int, list] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    order = [i for g in sorted(groups.values(), key=lambda g: g[0]) for i in g]
+    return [cartons[i] for i in order]
+
+
 def check_split_pos(cartons, done_pos=()) -> None:
     """A PO that is in 2+ cartons (or in an already packed carton AND a remaining one) MUST have its PO lines in the
     carton file, and a line may belong to one carton only. Otherwise the base class would tick every row of the PO.
@@ -147,6 +175,11 @@ class InvoicePackingStep(ItemPackingStep):
             raise RuntimeError(f"Carton file {path} could not be read ({e})")
         if not cartons:
             raise RuntimeError(f"Carton file {path} has no cartons")
+        grouped = group_cartons(cartons)
+        if [id(c) for c in grouped] != [id(c) for c in cartons]:
+            self.log.info("Cartons of the same PO moved next to each other: "
+                          + " ".join(str(c.get("no", "?")) for c in grouped))
+            cartons = grouped
         many = (len(cartons) + self.done_count) > 1
         n = len(cartons)
         off = self.done_count                   # shown numbers: carton (i + off) of (n + off)
