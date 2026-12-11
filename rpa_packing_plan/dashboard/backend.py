@@ -320,6 +320,31 @@ def text_to_lines(text) -> dict:
     return out
 
 
+def split_po_errors(cartons: list[dict]) -> list[str]:
+    """A PO that sits in 2+ cartons of ONE invoice must have its PO lines in EVERY one of those cartons, and a line
+    may be in one carton only. Otherwise the bot cannot tell the cartons apart and would tick the whole PO.
+    Checked at queue time, so the problem shows on the dashboard instead of half way through a run."""
+    count = Counter(p for c in cartons for p in set(c["pos"]))
+    norm = lambda v: str(v).strip().lstrip("0") or "0"
+    errs: list[str] = []
+    used: dict[str, dict[str, str]] = {}
+    for c in cartons:
+        ln = c.get("lines") or {}
+        for p in sorted(set(c["pos"])):
+            if count[p] < 2:
+                continue
+            if not ln.get(p):
+                errs.append(f"Carton {c['no']}: PO {p} is in {count[p]} cartons but has no PO lines "
+                            f"(fill 'PO Lines', e.g. {p}:10+20+30)")
+                continue
+            for v in {norm(x) for x in ln[p]}:
+                prev = used.setdefault(p, {}).get(v)
+                if prev is not None:
+                    errs.append(f"PO {p} line {v} is in carton {prev} and carton {c['no']}")
+                used[p][v] = c["no"]
+    return errs
+
+
 def split_cartons_two(cartons: list[dict]) -> list[list[dict]]:
     """EXACTLY 2 parts, as even as possible by unique POs. A carton is never cut; cartons that share a PO
     (directly or through a chain) are glued into one block that stays in one part. Returns [] if it cannot be split."""
@@ -391,6 +416,7 @@ def insert_jobs(rows: list[dict], batch: str, source: str) -> dict:
                     errs.append(f"Carton {no}: PO lines given for {', '.join(stray)}, which is not a PO of this carton")
                 else:
                     cartons[-1]["lines"] = ln
+        errs += split_po_errors(cartons)   # split PO without (or with overlapping) PO lines -> invalid, never tick all
         pos = list(dict.fromkeys(p for c in cartons for p in c["pos"]))
         customer = ", ".join(dict.fromkeys(v for v in (clean_cell(r.get("customer")) for r in g) if v))
         country = ", ".join(dict.fromkeys(v.upper() for v in (clean_cell(r.get("country")) for r in g) if v))
