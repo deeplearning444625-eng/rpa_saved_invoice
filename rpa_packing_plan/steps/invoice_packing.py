@@ -8,6 +8,7 @@ Crash protection:
     then continues the normal loop.
 """
 import json
+import os
 import time
 from pathlib import Path
 
@@ -16,6 +17,11 @@ from core.progress import mark_carton_done
 from steps.item_packing import ItemPackingStep
 from steps.order_search import ORDER_SELECTION_PAGE, OrderSelectionStep
 
+
+# 1 = old behaviour: ALWAYS go back to Order Selection between cartons (even when the next carton's PO is already
+# on the page). Default 0: a carton whose POs are all already selected (a PO split over 2+ cartons) goes straight
+# from UPDATE to the next carton's tick, on the same Item Packing page.
+ALWAYS_ORDER_SELECTION = os.getenv("ALWAYS_ORDER_SELECTION", "0").strip() == "1"
 
 # only exist on the Item Packing page (its 'Bulk Pack' / 'Free Pack' tabs) - same markers PreviewStep uses
 ITEM_PACKING_MARKERS = [":text-is('Bulk Pack')", ":text-is('Free Pack')"]
@@ -27,6 +33,14 @@ class InvoicePackingStep(ItemPackingStep):
     resume = False     # set by rpa_worker.py when continuing a plan that crashed part-way
     done_pos = ()      # POs of the cartons that are already packed (only used with resume)
     done_count = 0     # number of cartons already packed (only for the "Carton 4/7" log numbers)
+
+    more_cartons = False   # True while another carton of this invoice still has to be packed
+
+    def _click_preview(self):
+        """Preview is only for the END of the invoice. Refuse it while a next carton is still waiting."""
+        if self.more_cartons:
+            raise RuntimeError("Preview blocked: there is a next carton still to pack - Preview only after the last carton")
+        return super()._click_preview()
 
     def _gateway_ok(self) -> None:
         """Bad gateway on the current page? Refresh until it loads. Otherwise nothing happens."""
@@ -115,6 +129,7 @@ class InvoicePackingStep(ItemPackingStep):
             self._gateway_ok()
             self._wait_item_packing()          # be sure we are on the Item Packing page before filling it
             pos = [p for p in c["pos"] if p]
+            self.more_cartons = i < n          # a next carton exists -> Preview is not allowed yet
             self.log.info(f"[bold]=== Carton {i + off}/{n + off} (no {c.get('no', i + off)}) - {c['pkg']} - {len(pos)} PO ===[/bold]")
             # the base class reads its inputs from cfg (frozen dataclass -> same trick main.py uses)
             object.__setattr__(self.cfg, "pkg_code", c["pkg"])
@@ -129,18 +144,27 @@ class InvoicePackingStep(ItemPackingStep):
             self.pack_carton()                 # tick this carton's POs ... 21/23 UPDATE
             mark_carton_done(c)                # saved: a crash on a later carton will NOT redo this one
             self._gateway_ok()
-            if i < n:                          # more cartons: back to Order Selection for the next one
-                self._go_order_selection()     # 22/23 left menu > Order Selection
-                self._gateway_ok()
-                nxt = [p for p in cartons[i]["pos"] if p]   # next carton: ITS POs only > Next > Next > Item Packing
-                self.log.info(f"Carton {i + off}/{n + off} done - Order Selection for carton {i + off + 1}/{n + off} ({len(nxt)} PO)")
-                earlier = done_pos | {p for cc in cartons[:i] for p in cc["pos"] if p}
-                self._select_orders(nxt, len(earlier))   # earlier cartons stay selected
+            if i < n:                          # more cartons
+                nxt = [p for p in cartons[i]["pos"] if p]   # next carton: ITS POs only
+                earlier = done_pos | {p for cc in cartons[:i] for p in cc["pos"] if p}   # POs already selected on the page
+                if nxt and set(nxt) <= earlier and not ALWAYS_ORDER_SELECTION:
+                    # PO split over cartons: its remaining lines are still in the Available grid of THIS page
+                    # -> loop = tick > Pkg Code > qty > PLAN > range > weights > UPDATE, again, no Order Selection
+                    self.log.info(f"Carton {i + off}/{n + off} done - carton {i + off + 1}/{n + off} uses PO(s) already on "
+                                  f"this page: next carton starts at the tick (no Order Selection)")
+                    self._wait_no_mask(15000)  # after UPDATE a 'please wait' mask can still cover the page
+                    self.page.wait_for_timeout(500)
+                else:                          # new PO(s) needed: back to Order Selection for the next one
+                    self._go_order_selection() # 22/23 left menu > Order Selection
+                    self._gateway_ok()
+                    self.log.info(f"Carton {i + off}/{n + off} done - Order Selection for carton {i + off + 1}/{n + off} ({len(nxt)} PO)")
+                    self._select_orders(nxt, len(earlier))   # earlier cartons stay selected
             else:                              # LAST carton: no Order Selection (22/23) - Preview on this same page
                 self.log.info(f"Carton {i + off}/{n + off} done - last carton, Preview on this same page")
                 self._wait_no_mask(15000)      # after UPDATE a 'please wait' mask can still cover the page
                 self.page.wait_for_timeout(500)
 
+        self.more_cartons = False              # every carton packed -> Preview allowed
         self.log.info(f"All {n + off} carton(s) packed")
         if getattr(self, "skip_preview", False):  # loop worker: Preview is its own step (PreviewStep)
             return None
