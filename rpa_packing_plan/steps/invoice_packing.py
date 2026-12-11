@@ -15,7 +15,7 @@ from pathlib import Path
 
 from core.gateway import refresh_if_gateway_error
 from core.progress import mark_carton_done
-from steps.item_packing import ItemPackingStep
+from steps.item_packing import SLOW_FACTOR, SLOW_MAX, ItemPackingStep
 from steps.order_search import ORDER_SELECTION_PAGE, OrderSelectionStep
 
 
@@ -23,6 +23,13 @@ from steps.order_search import ORDER_SELECTION_PAGE, OrderSelectionStep
 # on the page). Default 0: a carton whose POs are all already selected (a PO split over 2+ cartons) goes straight
 # from UPDATE to the next carton's tick, on the same Item Packing page.
 ALWAYS_ORDER_SELECTION = os.getenv("ALWAYS_ORDER_SELECTION", "0").strip() == "1"
+
+# Retries of the between-carton moves (Order Selection link, waiting for the Item Packing page). Both can be repeated
+# safely. 0 = no retry. (Retries of the carton itself: CARTON_RETRIES in item_packing.py.)
+try:
+    TRANSITION_RETRIES = max(0, int(os.getenv("TRANSITION_RETRIES", "2").strip() or 2))
+except ValueError:
+    TRANSITION_RETRIES = 2
 
 # only exist on the Item Packing page (its 'Bulk Pack' / 'Free Pack' tabs) - same markers PreviewStep uses
 ITEM_PACKING_MARKERS = [":text-is('Bulk Pack')", ":text-is('Free Pack')"]
@@ -178,6 +185,29 @@ class InvoicePackingStep(ItemPackingStep):
             f"URL: {self.page.url} | Page says: {self.page_text()}"
         )
 
+    def _before_retry(self) -> None:
+        self._gateway_ok()      # a Bad gateway page is the commonest reason a carton fails: refresh it first
+
+    def _retry_step(self, label: str, fn, tries: int = TRANSITION_RETRIES):
+        """Run an IDEMPOTENT between-carton action (fn can safely run again: it returns at once when already done).
+        On an error: refresh a Bad gateway page, close popups, be more patient, try again. Last try re-raises."""
+        for attempt in range(1, tries + 2):
+            try:
+                return fn()
+            except Exception as e:  # noqa: BLE001
+                if attempt > tries:
+                    raise
+                msg = str(e).strip().splitlines()[0][:160] if str(e).strip() else type(e).__name__
+                self.log.warning(f"[bold yellow]{label} failed (try {attempt}/{tries + 1}): {msg} - trying again[/bold yellow]")
+                self._slow = min(SLOW_MAX, max(self._slow, SLOW_FACTOR) * 1.25)
+                try:
+                    self._gateway_ok()
+                    self._close_popups()
+                    self._wait_no_mask(8000)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._pause(1500 * attempt)
+
     def _check_split_pos(self, cartons, done_pos) -> None:
         check_split_pos(cartons, done_pos)
 
@@ -218,7 +248,7 @@ class InvoicePackingStep(ItemPackingStep):
 
         for i, c in enumerate(cartons, 1):
             self._gateway_ok()
-            self._wait_item_packing()          # be sure we are on the Item Packing page before filling it
+            self._retry_step("Waiting for Item Packing", self._wait_item_packing)   # be sure we are on the Item Packing page before filling it
             pos = [p for p in c["pos"] if p]
             self.more_cartons = i < n          # a next carton exists -> Preview is not allowed yet
             sel_before = done_pos | {p for cc in cartons[:i - 1] for p in cc["pos"] if p}
@@ -237,7 +267,12 @@ class InvoicePackingStep(ItemPackingStep):
             if self.expect_lines:
                 self.log.info(f"    PO split over cartons - PO lines of this carton: {self.expect_lines}")
 
-            self.pack_carton()                 # tick this carton's POs ... 21/23 UPDATE
+            try:
+                self.pack_carton()             # tick this carton's POs ... 21/23 UPDATE (retries inside: CARTON_RETRIES)
+            except Exception:
+                self.log.error(f"[bold red]Carton {i + off}/{n + off} (no {c.get('no', i + off)}) failed. Cartons before it are "
+                               f"saved - a rerun continues with this carton.[/bold red]")
+                raise
             mark_carton_done(c)                # saved: a crash on a later carton will NOT redo this one
             self._gateway_ok()
             if i < n:                          # more cartons
@@ -251,7 +286,7 @@ class InvoicePackingStep(ItemPackingStep):
                     self._wait_no_mask(15000)  # after UPDATE a 'please wait' mask can still cover the page
                     self.page.wait_for_timeout(500)
                 else:                          # new PO(s) needed: back to Order Selection for the next one
-                    self._go_order_selection() # 22/23 left menu > Order Selection
+                    self._retry_step("Order Selection link", self._go_order_selection)   # 22/23 left menu > Order Selection
                     self._gateway_ok()
                     lbl = carton_label(cartons, i, off, n + off, earlier)   # i = index of the NEXT carton
                     self.log.info(f"Carton {i + off}/{n + off} done - Order Selection for carton {lbl} ({len(nxt)} PO, together)")
