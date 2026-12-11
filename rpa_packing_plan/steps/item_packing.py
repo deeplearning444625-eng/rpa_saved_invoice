@@ -5,6 +5,30 @@ from decimal import Decimal, InvalidOperation
 from core.step import Step
 
 PAGE_MARK = [":text-matches('Item Packing', 'i')"]
+# 0 (default) = NO automatic retry: a carton that fails stops the run with its error, and you rerun it by hand.
+# CARTON_RETRIES=2 in .env turns on recovery ON THE SAME PAGE (close the popups, continue where it stopped).
+try:
+    CARTON_RETRIES = max(0, int(os.getenv("CARTON_RETRIES", "0").strip() or 0))
+except ValueError:
+    CARTON_RETRIES = 0
+# Slow system: every wait of this step is multiplied by a factor. SLOW_FACTOR = fixed minimum (1 = normal, 2 = twice
+# as patient ...). On top of that the step watches how long Nexus needs (loading boxes, dropdown lists) and raises the
+# factor by itself when Nexus is slow (up to SLOW_MAX), and lowers it again when Nexus is fast.
+def _envf(name: str, default: float) -> float:
+    try:
+        return max(1.0, float(os.getenv(name, str(default)).strip() or default))
+    except ValueError:
+        return default
+
+
+SLOW_FACTOR = _envf("SLOW_FACTOR", 1.0)
+SLOW_MAX = max(SLOW_FACTOR, _envf("SLOW_MAX", 4.0))
+LOADING = [".x-mask-msg", ":text-matches('^ *(Loading|Please wait|Processing)', 'i')"]  # NOT .ext-el-mask: a modal window has it all the time
+
+# Errors that a retry cannot fix (wrong data / config): stop at once.
+FATAL_ERRORS = ("not found in the dropdown", "No Pkg Code", "must be numbers", "must be bigger",
+                "carton quantity is", "column of the Available grid not found", "Not found in the Item Packing grid",
+                "Selected Totals shows 0", "no PO-line", "Quantity not entered")
 # 1/23 Tick the POs: the header checkbox (all rows at once, fast). TICK_BY_PO=1 in .env = the old PO-by-PO ticking.
 TICK_BY_PO = os.getenv("TICK_BY_PO", "0").strip() == "1"
 
@@ -107,6 +131,49 @@ def option_regex(pkg: str) -> re.Pattern:
 class ItemPackingStep(Step):
     name = "Step 4 - Item Packing"
 
+    # --- slow system: scaled waits ------------------------------------------------------------
+    _slow = SLOW_FACTOR      # current factor (SLOW_FACTOR .. SLOW_MAX)
+
+    def _t(self, ms) -> int:
+        """A wait in ms, scaled by the current slow factor."""
+        return int(ms * self._slow)
+
+    def _pause(self, ms: int) -> None:
+        self.page.wait_for_timeout(self._t(ms))
+
+    def first_visible(self, selectors, *a, **kw):
+        if "timeout" in kw and kw["timeout"]:
+            kw["timeout"] = self._t(kw["timeout"])
+        return super().first_visible(selectors, *a, **kw)
+
+    def last_visible(self, selectors, *a, **kw):
+        if "timeout" in kw and kw["timeout"]:
+            kw["timeout"] = self._t(kw["timeout"])
+        return super().last_visible(selectors, *a, **kw)
+
+    def _adapt(self, took: float, label: str, slow_after: float = 5.0) -> None:
+        """Raise the factor when something needed longer than `slow_after` s, lower it again when things are fast."""
+        old = self._slow
+        if took > slow_after:
+            self._slow = min(SLOW_MAX, max(SLOW_FACTOR, old * 1.5))
+        elif took < slow_after / 3 and old > SLOW_FACTOR:
+            self._slow = max(SLOW_FACTOR, old * 0.85)
+        if round(self._slow, 2) != round(old, 2):
+            word = "slow" if self._slow > old else "fast again"
+            self.log.info(f"    System is {word} ({label}: {took:.1f} s) - waits are now x{self._slow:.1f}")
+
+    def _settle(self, label: str = "", max_ms: int = 30000) -> None:
+        """After a click that makes Nexus load: wait until no 'Loading ...' box is showing (never the modal mask of an
+        open window). The time it needed also tells the step how slow the system is."""
+        t0 = time.time()
+        limit = self._t(max_ms) / 1000
+        while time.time() - t0 < limit and self._now(LOADING):
+            self.page.wait_for_timeout(250)
+        took = time.time() - t0
+        if took >= limit:
+            self.log.warning(f"    still loading after {took:.0f} s ({label}) - going on")
+        self._adapt(took, label or "loading")
+
     def run(self):
         """Single carton (orders flow): pack it, go to Order Selection, click Preview."""
         self.pack_carton()
@@ -120,10 +187,32 @@ class ItemPackingStep(Step):
         if not pkg:
             raise RuntimeError("No Pkg Code. Set PKG_CODE in .env or run: py main.py --pkg TAC52")
 
+        self._ranges_before = None          # None = this carton has not reached the PLAN step yet
+        planned = False                     # True = the carton's range exists in the Planned grid
+        for attempt in range(1, CARTON_RETRIES + 2):
+            try:
+                if not planned:
+                    self._tick_and_plan(pkg)        # tick > Pkg Code > qty > PLAN > Create
+                    planned = True
+                self._edit_range()                  # tick the new range > EDIT
+                self._edit_weights()                # weights > UPDATE
+                self.log_timing("pkg_plan_weights", time.perf_counter() - self._t_rest)  # Pkg Code ... UPDATE
+                self.log.info("[bold green]Carton packed (UPDATE done)[/bold green]")
+                return
+            except Exception as e:  # noqa: BLE001
+                msg = str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__
+                if attempt > CARTON_RETRIES or any(f in str(e) for f in FATAL_ERRORS):
+                    raise
+                self.log.warning(f"[bold yellow]Carton failed (try {attempt}/{CARTON_RETRIES + 1}): {msg} - "
+                                 f"recovering on this page and trying again[/bold yellow]")
+                planned = self._recover(planned)
+
+    def _tick_and_plan(self, pkg: str) -> None:
+        """Steps 1-11: tick the PO rows, Pkg Code, quantity, PLAN > Mixed > Apply To All > Create > Confirm."""
         self.log.info("Wait for the Item Packing page")
         with self.timed("grid_page"):  # Add/Remove opened -> Item Packing page showing
             self.first_visible(PAGE_MARK, timeout=40000)
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
 
         with self.timed("grid_rows"):  # PO rows appear in the grid
             self.first_visible(ROW_CHECK, timeout=20000)
@@ -143,7 +232,8 @@ class ItemPackingStep(Step):
             else:
                 self.log.info("1/23 Tick all PO rows")
                 self._tick_all()
-        t_rest = time.perf_counter()
+        self._t_rest = time.perf_counter()
+        self._settle("tick")
 
         self.log.info(f"2/23 Enter Pkg Code: {pkg}")
         box = self.first_visible(PKG_BOX, timeout=15000)
@@ -157,7 +247,8 @@ class ItemPackingStep(Step):
 
         self.log.info("3/23 Select the Pkg Code from the list")
         self._pick_option(pkg, box)
-        self.page.wait_for_timeout(500)
+        self._pause(500)
+        self._settle("Pkg Code")
 
         self.log.info("4/23 Read total selected items")
         qty = self._selected_items()
@@ -176,14 +267,79 @@ class ItemPackingStep(Step):
         if q.input_value().strip() != str(qty):
             raise RuntimeError(f"Quantity not entered correctly (box holds: {q.input_value()!r})")
         q.press("Tab")  # commit the value
-        self.page.wait_for_timeout(500)
+        self._pause(500)
 
         self._ranges_before = {r for r, _ in self._planned_rows()}  # ranges of earlier cartons
         self._plan_popup()
-        self._edit_range()
-        self._edit_weights()
-        self.log_timing("pkg_plan_weights", time.perf_counter() - t_rest)  # Pkg Code ... UPDATE
-        self.log.info("[bold green]Carton packed (UPDATE done)[/bold green]")
+        self._settle("plan")
+
+    # --- recovery after an error (same page, no restart of the plan) -----------------------------
+    _JS_TAG_CLOSE = """() => { let n = 0; const vw = innerWidth, vh = innerHeight;
+        document.querySelectorAll('.x-window').forEach(w => {
+            const r = w.getBoundingClientRect(), cs = getComputedStyle(w);
+            if (cs.visibility === 'hidden' || cs.display === 'none' || r.width <= 0) return;
+            if (!(r.x + r.width / 2 >= 0 && r.x + r.width / 2 <= vw && r.y + r.height / 2 >= 0 && r.y + r.height / 2 <= vh)) return;
+            const t = w.querySelector('.x-tool-close');
+            if (t) { t.setAttribute('data-rpa-close', '1'); n++; }
+        });
+        return n; }"""
+
+    def _close_popups(self) -> None:
+        """Close every Ext window that is open on screen (Add Packages / Edit Packages / Confirm)."""
+        for _ in range(4):
+            closed = False
+            for frame in self.page.frames:
+                try:
+                    if not frame.evaluate(self._JS_TAG_CLOSE):
+                        continue
+                    btn = frame.locator("[data-rpa-close='1']").last
+                    btn.click(timeout=3000)
+                    frame.evaluate("() => document.querySelectorAll('[data-rpa-close]').forEach(e => e.removeAttribute('data-rpa-close'))")
+                    closed = True
+                    self._pause(700)
+                except Exception:
+                    continue
+            if not closed:
+                break
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+    def _new_range_exists(self) -> bool:
+        before = getattr(self, "_ranges_before", None)
+        if before is None:
+            return False
+        return bool({r for r, _ in self._planned_rows()} - before)
+
+    def _untick_available(self) -> None:
+        """Untick every ticked row of the Available grid (clean start for a carton that has not been planned)."""
+        for row in self._avail_rows():
+            if self._is_ticked(row):
+                try:
+                    row.locator("div.x-grid3-row-checker, [class*='row-checker'], input[type='checkbox']").first.click()
+                except Exception:
+                    continue
+        self._pause(300)
+
+    def _recover(self, planned: bool) -> bool:
+        """Back to a known state after an error. Returns True when this carton's range already exists in the Planned
+        grid (then only EDIT > weights > UPDATE is repeated), False when the carton has to start again from the tick."""
+        self._close_popups()
+        self._wait_no_mask(8000)
+        self._pause(1000)
+        if self._new_range_exists():
+            self.log.info("    the carton's range already exists in the Planned grid - repeating EDIT > weights > UPDATE only")
+            return True
+        if planned:
+            self.log.warning("    the carton's range is not in the Planned grid any more - starting this carton again")
+        else:
+            self.log.info("    carton not planned yet - starting it again from the tick")
+        try:
+            self._untick_available()
+        except Exception as e:  # noqa: BLE001
+            self.log.warning(f"    could not clear the ticks: {str(e).splitlines()[0][:120]}")
+        return False
 
     # --- 1b. tick by PO line (a PO that is split over 2+ cartons) ------------------------------
     @staticmethod
@@ -359,7 +515,7 @@ class ItemPackingStep(Step):
         self.log.info(f"    {len(want)} PO line row(s) ticked")
         if not self._wait_items(5000):
             raise RuntimeError("Could not tick the PO line rows (Selected Totals still 0)")
-        self.page.wait_for_timeout(300)
+        self._pause(300)
         _, _, n_lines = self._grid_counts()
         if n_lines is not None and n_lines != len(want):
             raise RuntimeError(f"Selected Totals shows {n_lines} line(s) but {len(want)} row(s) should be ticked "
@@ -437,7 +593,7 @@ class ItemPackingStep(Step):
         if not ticked:
             self.log.warning("Header tick did not show in Selected Totals - ticking the rows one by one")
             self._tick_rows_one_by_one()
-        self.page.wait_for_timeout(300)
+        self._pause(300)
 
         shown, total, lines = self._grid_counts()
         if total is None or lines is None:
@@ -556,7 +712,7 @@ class ItemPackingStep(Step):
             raise RuntimeError("Could not tick the PO rows (Selected Totals still 0)")
 
     def _wait_items(self, timeout: int) -> bool:
-        deadline = timeout // 250
+        deadline = self._t(timeout) // 250
         for _ in range(int(deadline) + 1):
             n = self._selected_items()
             if n:
@@ -608,7 +764,8 @@ class ItemPackingStep(Step):
 
     def _pick_option(self, pkg: str, box=None) -> None:
         rx = option_regex(pkg)
-        deadline = 80  # x 250 ms = 20 s (was 6 s): the combo list is slow when Nexus is slow
+        deadline = int(80 * self._slow)  # x 250 ms = 20 s (x slow factor): the combo list is slow when Nexus is slow
+        t_pick = time.time()
         for attempt in range(deadline):
             for frame in self.page.frames:
                 try:
@@ -619,6 +776,7 @@ class ItemPackingStep(Step):
                             label = " ".join(item.inner_text().split())
                             self.log.info(f"    Selecting: {label}")
                             item.click()
+                            self._adapt(time.time() - t_pick, "Pkg Code list", 4.0)
                             return
                 except Exception:
                     continue
@@ -647,7 +805,7 @@ class ItemPackingStep(Step):
         self.log.info("6/23 Click PLAN")
         self.last_visible(PLAN_BTN, timeout=15000).click()
         self.first_visible(POPUP_TITLE, timeout=25000)  # 'Add Packages' window
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
 
         self.log.info("7/23 Open the 'Plan Remainders As' dropdown")
         mixed = re.compile(r"^\s*Mixed\s*$", re.I)
@@ -666,7 +824,7 @@ class ItemPackingStep(Step):
 
         self.log.info("8/23 Select Mixed")
         item.click()
-        self.page.wait_for_timeout(500)
+        self._pause(500)
         try:
             val = self.first_visible(REMAINDERS_BOX, timeout=3000).input_value().strip()
             if val.lower() != "mixed":
@@ -676,7 +834,7 @@ class ItemPackingStep(Step):
 
         self.log.info("9/23 Click Apply To All")
         self.last_visible(APPLY_ALL, timeout=15000).click()
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
 
         self.log.info("10/23 Click Create")
         self.last_visible(CREATE_BTN, timeout=15000).click()
@@ -684,7 +842,7 @@ class ItemPackingStep(Step):
         self.log.info("11/23 Confirm: click CREATE ranges")
         # Poll every 100 ms: Confirm dialog shows -> click it; 'Add Packages' window closes by itself
         # (no Confirm needed) -> go on at once. The old code always waited 10 s when there was no dialog.
-        deadline = time.time() + 12
+        deadline = time.time() + self._t(12000) / 1000
         confirm = False
         while time.time() < deadline:
             if self._now(CONFIRM_TITLE):
@@ -700,7 +858,7 @@ class ItemPackingStep(Step):
             self.log.warning("No Confirm dialog and the window did not close - continuing")
         self.page.wait_for_timeout(200)
         try:  # the popup should close once the packages are created
-            self.page.locator(POPUP_TITLE[0]).first.wait_for(state="hidden", timeout=20000)
+            self.page.locator(POPUP_TITLE[0]).first.wait_for(state="hidden", timeout=self._t(20000))
         except Exception:
             self.log.warning("'Add Packages' window is still open - check the page")
 
@@ -755,7 +913,7 @@ class ItemPackingStep(Step):
         # Carton 2+: the Planned grid already holds the earlier cartons' ranges -> tick only the NEW one.
         before = getattr(self, "_ranges_before", set())
         new_row = None
-        for _ in range(40):  # up to 10 s for the new range to appear
+        for _ in range(int(40 * self._slow)):  # up to 10 s (x slow factor) for the new range to appear
             fresh = [(no, row) for no, row in self._planned_rows() if no not in before]
             if fresh:
                 no, new_row = fresh[-1]
@@ -765,7 +923,8 @@ class ItemPackingStep(Step):
 
         if new_row is not None:
             box = new_row.locator("div.x-grid3-row-checker, [class*='row-checker'], input[type='checkbox']").first
-            box.click()
+            if "x-grid3-row-selected" not in (new_row.get_attribute("class") or ""):   # a 2nd click would UNtick it
+                box.click()
             if "selected" not in (new_row.get_attribute("class") or "") and not self._row_selected(1500):
                 self.log.warning("Checkbox did not select the row - clicking the range cell")
                 new_row.locator("td").nth(2).click()
@@ -785,7 +944,8 @@ class ItemPackingStep(Step):
 
         self.log.info("13/23 Click EDIT")
         self.last_visible(EDIT_BTN, timeout=15000).click()
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
+        self._settle("EDIT")
 
     def _row_selected(self, timeout: int) -> bool:
         for _ in range(int(timeout // 250) + 1):
@@ -866,7 +1026,7 @@ class ItemPackingStep(Step):
         return f"viewport {d['vw']}x{d['vh']} | windows: " + (" ; ".join(rows) or "none")
 
     def _wm_open(self, timeout_ms: int) -> bool:
-        for _ in range(int(timeout_ms // 250) + 1):
+        for _ in range(int(self._t(timeout_ms) // 250) + 1):
             if self._edit_state()[1]:
                 return True
             self.page.wait_for_timeout(250)
@@ -876,9 +1036,9 @@ class ItemPackingStep(Step):
         """The Edit Packages window of THIS carton is open on screen. After a carton on the same page (no page reload)
         only an old hidden copy may exist and EDIT did not open a new one -> click EDIT again, up to 3 times."""
         for attempt in (1, 2, 3):
-            for _ in range(40):                                  # up to 10 s
+            for _ in range(int(40 * self._slow)):                # up to 10 s (x slow factor)
                 if self._edit_state()[0]:
-                    self.page.wait_for_timeout(500)
+                    self._pause(500)
                     return
                 self.page.wait_for_timeout(250)
             self.log.warning(f"    Edit Packages window is not on screen (try {attempt}/3) - {self._windows_diag()}")
@@ -893,7 +1053,7 @@ class ItemPackingStep(Step):
     def _prop_cell(self, name: str):
         """Value cell of a row in the Edit panel's Name/Value grid: the LAST match whose centre is on screen
         (old hidden windows of earlier cartons are skipped). One JS call, so it is fast."""
-        end = time.time() + 15
+        end = time.time() + self._t(15000) / 1000
         while time.time() < end:
             for frame in self.page.frames:
                 try:
@@ -923,7 +1083,7 @@ class ItemPackingStep(Step):
             cell = self._prop_cell(name)
             try:
                 cell.scroll_into_view_if_needed(timeout=3000)
-                cell.click(timeout=8000)
+                cell.click(timeout=self._t(8000))
                 return
             except Exception as e:  # noqa: BLE001
                 last = e
@@ -933,7 +1093,7 @@ class ItemPackingStep(Step):
                     cover = "?"
                 self.log.warning(f"    click '{name}' attempt {attempt}/3 failed: {str(e).splitlines()[0][:120]} "
                                  f"| on top of it: {cover}")
-                self.page.wait_for_timeout(1000)
+                self._pause(1000)
         raise RuntimeError(f"Could not click '{name}' in the Edit Packages window: {str(last).splitlines()[0][:200]}")
 
     def _set_prop(self, name: str, value: str) -> None:
@@ -942,11 +1102,11 @@ class ItemPackingStep(Step):
                 self._prop_cell(name).dblclick()
             else:
                 self._click_prop_cell(name)
-            self.page.wait_for_timeout(300)
+            self._pause(300)
             self.page.keyboard.press("Control+A")      # remove the old number
             self.page.keyboard.type(value, delay=40)
             self.page.keyboard.press("Enter")          # commit
-            self.page.wait_for_timeout(500)
+            self._pause(500)
             shown = (self._prop_cell(name).inner_text() or "").strip()
             try:
                 if Decimal(shown) == Decimal(value):
@@ -981,7 +1141,7 @@ class ItemPackingStep(Step):
         if opt is None:
             raise RuntimeError("'Kilograms' not found in the Weight UOM list")
         opt.click()
-        self.page.wait_for_timeout(500)
+        self._pause(500)
 
         self.log.info(f"16/23 Net Net Weight = {nnw}")
         self._set_prop("Net Net Weight", nnw)
@@ -1007,15 +1167,17 @@ class ItemPackingStep(Step):
 
         self.log.info("20/23 Click Apply To All")
         self.last_visible(APPLY_ALL, timeout=15000).click()
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
+        self._settle("Apply To All")
 
         self.log.info("21/23 Click UPDATE")
         self.last_visible(UPDATE_BTN, timeout=15000).click()
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
         try:  # the Edit Packages window should close after UPDATE
-            self.page.locator(EDIT_POPUP[0]).first.wait_for(state="hidden", timeout=20000)
+            self.page.locator(EDIT_POPUP[0]).first.wait_for(state="hidden", timeout=self._t(20000))
         except Exception:
             self.log.warning("'Edit Packages' window is still open after UPDATE - check the page")
+        self._settle("UPDATE")
 
     def _now(self, selectors) -> bool:
         """Instant check (no waiting, never raises): is any of these selectors visible right now?"""
@@ -1038,7 +1200,7 @@ class ItemPackingStep(Step):
             self.ensure_active()
             if self._now(ORDER_PAGE_READY):
                 return True
-            self.page.wait_for_timeout(300)
+            self._pause(300)
         return False
 
     def _wait_no_mask(self, timeout_ms: int = 8000) -> None:
@@ -1091,14 +1253,14 @@ class ItemPackingStep(Step):
         if self._now(ORDER_PAGE_READY):  # already there
             return
         self._wait_no_mask()
-        self.page.wait_for_timeout(300)
+        self._pause(300)
 
         cands = []
         for _ in range(30):  # menu may still be rendering
             cands = self._order_links()
             if cands:
                 break
-            self.page.wait_for_timeout(500)
+            self._pause(500)
         if not cands:
             raise RuntimeError("Order Selection link not found in the left menu.\n" + self.dump_inputs())
 
@@ -1136,7 +1298,7 @@ class ItemPackingStep(Step):
                     self.log.warning(f"    {method}: {str(e).splitlines()[0][:150]}")
                     continue
                 if self._order_selection_loaded(wait_ms if first else min(wait_ms, 30000)):
-                    self.page.wait_for_timeout(500)
+                    self._pause(500)
                     self.log.info(f"    Order Selection page loaded ({method})")
                     return
                 first = False
@@ -1146,7 +1308,7 @@ class ItemPackingStep(Step):
         try:
             self.last_visible(_btn("Back"), timeout=5000).click(no_wait_after=True)
             if self._order_selection_loaded(wait_ms):
-                self.page.wait_for_timeout(500)
+                self._pause(500)
                 self.log.info("    Order Selection page loaded (Back button)")
                 return
         except Exception as e:  # noqa: BLE001
@@ -1166,7 +1328,7 @@ class ItemPackingStep(Step):
         btn.scroll_into_view_if_needed()
         before = set(self.page.context.pages)
         btn.click()
-        self.page.wait_for_timeout(1000)
+        self._pause(1000)
         new = [pg for pg in self.page.context.pages if pg not in before]
         if new:  # Preview opened in a new tab - follow it
             target = new[-1]
@@ -1183,7 +1345,7 @@ class ItemPackingStep(Step):
     def _read_gross(self, timeout: int = 4000) -> str:
         """Read Gross Weight, waiting a moment for the page to finish calculating it."""
         shown = ""
-        for _ in range(int(timeout // 250) + 1):
+        for _ in range(int(self._t(timeout) // 250) + 1):
             shown = self._read_prop("Gross Weight")
             try:
                 Decimal(shown)
