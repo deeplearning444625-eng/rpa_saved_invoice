@@ -51,6 +51,36 @@ class InvoicePackingStep(ItemPackingStep):
             f"URL: {self.page.url} | Page says: {self.page_text()}"
         )
 
+    def _check_split_pos(self, cartons, done_pos) -> None:
+        """A PO that is in 2+ cartons (or in an already packed carton AND a remaining one) MUST have its PO lines in
+        the carton file. Without them the base class would tick every row of the PO (= all lines in carton 1).
+        Checked for ALL cartons before anything is packed, so a bad carton file stops the run at once."""
+        count = {}
+        for c in cartons:
+            for p in {p for p in c["pos"] if p}:
+                count[p] = count.get(p, 0) + 1
+        split = {p for p, k in count.items() if k > 1} | (set(done_pos) & set(count))
+        if not split:
+            return
+        used = {}                                              # po -> {line: carton no}
+        problems = []
+        for i, c in enumerate(cartons, 1):
+            self.expect_lines = c.get("lines") or None
+            have = self._po_lines()
+            for p in sorted({p for p in c["pos"] if p} & split):
+                if not have.get(p):
+                    problems.append(f"carton {c.get('no', i)}: PO {p} is in 2+ cartons but has no PO lines")
+                    continue
+                for ln in have[p]:
+                    prev = used.setdefault(p, {}).get(ln)
+                    if prev is not None:
+                        problems.append(f"PO {p} line {ln} is in carton {prev} and carton {c.get('no', i)}")
+                    used[p][ln] = c.get("no", i)
+        self.expect_lines = None
+        if problems:
+            raise RuntimeError("Carton file: split PO needs PO lines (never tick all) - " + "; ".join(problems)
+                               + ". Check the 'PO Line Item' column of the uploaded packing file.")
+
     def _select_orders(self, pos, selected_before) -> None:
         self.first_visible(ORDER_SELECTION_PAGE, timeout=30000)
         sel = OrderSelectionStep(self.page, self.cfg, self.log)
@@ -70,6 +100,7 @@ class InvoicePackingStep(ItemPackingStep):
         n = len(cartons)
         off = self.done_count                   # shown numbers: carton (i + off) of (n + off)
         done_pos = set(self.done_pos)
+        self._check_split_pos(cartons, done_pos)   # split PO without PO lines -> stop BEFORE ticking anything
 
         if self.resume:
             first = [p for p in cartons[0]["pos"] if p]

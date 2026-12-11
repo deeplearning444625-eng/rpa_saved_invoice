@@ -227,7 +227,8 @@ class ItemPackingStep(Step):
                     row = rows.nth(i)
                     if not row.is_visible():
                         continue
-                    if ay is not None and row.bounding_box()["y"] <= ay:
+                    bb = row.bounding_box()
+                    if bb is None or (ay is not None and bb["y"] <= ay):
                         continue
                     out.append(row)
             except Exception:
@@ -289,10 +290,12 @@ class ItemPackingStep(Step):
             if not po:
                 continue
             if po in lines:
-                if col is not None and col < len(cells):
-                    cand = {self._norm_line(cells[col])}
-                else:
-                    cand = {self._norm_line(t) for t in re.split(r"\s+", text)}
+                if col is None or col >= len(cells):
+                    # Do NOT guess from the row text: Available Qty / Pkg Code etc. can equal a line number
+                    # (e.g. qty 10 would be ticked as line 10). Stop instead of ticking wrong rows.
+                    raise RuntimeError("'Line #' column of the Available grid not found - cannot tick by PO line "
+                                       f"(row cells: {cells[:8]})")
+                cand = {self._norm_line(cells[col])}
                 hit = cand & lines[po]
                 if not hit:
                     continue
@@ -318,6 +321,11 @@ class ItemPackingStep(Step):
         self.log.info(f"    {len(want)} PO line row(s) ticked")
         if not self._wait_items(5000):
             raise RuntimeError("Could not tick the PO line rows (Selected Totals still 0)")
+        self.page.wait_for_timeout(300)
+        _, _, n_lines = self._grid_counts()
+        if n_lines is not None and n_lines != len(want):
+            raise RuntimeError(f"Selected Totals shows {n_lines} line(s) but {len(want)} row(s) should be ticked "
+                               f"({'; '.join(f'{p}: {sorted(v, key=int)}' for p, v in lines.items())})")
         exp = getattr(self, "expect_qty", None)
         qty = self._selected_items()
         if exp and str(exp).isdigit() and qty != int(exp):
