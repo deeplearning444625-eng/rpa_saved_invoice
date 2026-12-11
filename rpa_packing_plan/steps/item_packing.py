@@ -813,33 +813,97 @@ class ItemPackingStep(Step):
         fmt = lambda d: format(d.normalize(), "f")
         return fmt(nnw), fmt(nw), fmt(gw), fmt(tare)
 
+    _JS_CELL = """name => {
+        const vw = innerWidth, vh = innerHeight;
+        const snap = document.evaluate(`//*[normalize-space(text())='${name}']/ancestor::tr[1]/td[last()]`,
+            document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        let best = null;
+        for (let i = 0; i < snap.snapshotLength; i++) {
+            const e = snap.snapshotItem(i), r = e.getBoundingClientRect();
+            if (e.offsetParent !== null && getComputedStyle(e).visibility !== 'hidden' && r.width > 0 && r.height > 0
+                && r.x + r.width / 2 >= 0 && r.x + r.width / 2 <= vw && r.y + r.height / 2 >= 0 && r.y + r.height / 2 <= vh)
+                best = e;
+        }
+        return best;
+    }"""
+
+    _JS_WINDOWS = """() => {
+        const vw = innerWidth, vh = innerHeight;
+        return {vw, vh, wins: Array.from(document.querySelectorAll('.x-window')).map(w => {
+            const r = w.getBoundingClientRect(), cs = getComputedStyle(w);
+            const title = ((w.querySelector('.x-window-header-text') || {}).innerText || '').trim();
+            const on = cs.visibility !== 'hidden' && cs.display !== 'none' && r.width > 0 && r.height > 0
+                && r.x + r.width / 2 >= 0 && r.x + r.width / 2 <= vw && r.y + r.height / 2 >= 0 && r.y + r.height / 2 <= vh;
+            const tab = Array.from(w.querySelectorAll('*')).some(e => e.children.length === 0
+                && /Weights And Measures/i.test(e.innerText || '') && e.offsetParent !== null
+                && e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().x < vw);
+            return {title, on, tab, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width),
+                    h: Math.round(r.height), z: cs.zIndex, cls: (w.className || '').slice(0, 60)};
+        })};
+    }"""
+
+    def _windows(self) -> dict:
+        """All Ext windows of the page with 'on' = centre is on screen. Nexus keeps the windows of earlier cartons in
+        the page (parked off screen, but Playwright still calls them 'visible'), so 'visible' proves nothing."""
+        for frame in self.page.frames:
+            try:
+                d = frame.evaluate(self._JS_WINDOWS)
+                if d.get("wins"):
+                    return d
+            except Exception:
+                continue
+        return {"vw": 0, "vh": 0, "wins": []}
+
+    def _edit_state(self):
+        """(edit window on screen?, its 'Weights And Measures' tab showing?)"""
+        on = [w for w in self._windows()["wins"] if re.fullmatch(r"(?i)edit packages", w["title"]) and w["on"]]
+        return bool(on), any(w["tab"] for w in on)
+
+    def _windows_diag(self) -> str:
+        d = self._windows()
+        rows = [f"'{w['title'] or '?'}' {'ON' if w['on'] else 'off'} at {w['x']},{w['y']} {w['w']}x{w['h']} z={w['z']}"
+                for w in d["wins"]]
+        return f"viewport {d['vw']}x{d['vh']} | windows: " + (" ; ".join(rows) or "none")
+
+    def _wm_open(self, timeout_ms: int) -> bool:
+        for _ in range(int(timeout_ms // 250) + 1):
+            if self._edit_state()[1]:
+                return True
+            self.page.wait_for_timeout(250)
+        return False
+
+    def _ensure_edit_window(self) -> None:
+        """The Edit Packages window of THIS carton is open on screen. After a carton on the same page (no page reload)
+        only an old hidden copy may exist and EDIT did not open a new one -> click EDIT again, up to 3 times."""
+        for attempt in (1, 2, 3):
+            for _ in range(40):                                  # up to 10 s
+                if self._edit_state()[0]:
+                    self.page.wait_for_timeout(500)
+                    return
+                self.page.wait_for_timeout(250)
+            self.log.warning(f"    Edit Packages window is not on screen (try {attempt}/3) - {self._windows_diag()}")
+            if attempt < 3:
+                try:
+                    self.last_visible(EDIT_BTN, timeout=5000).click()
+                    self.log.info("    clicked EDIT again")
+                except Exception as e:  # noqa: BLE001
+                    self.log.warning(f"    EDIT click: {str(e).splitlines()[0][:120]}")
+        raise RuntimeError("Edit Packages window never opened on screen. " + self._windows_diag())
+
     def _prop_cell(self, name: str):
-        """Value cell of a row in the Edit panel's Name/Value grid.
-        Nexus keeps the Edit Packages windows of EARLIER cartons in the page (hidden far off screen, which Playwright
-        still calls 'visible'). 'The last visible one' then can be such an old copy -> click: 'element is outside
-        of the viewport' (job_118, carton 4). So: of all matches take the LAST one whose centre is on screen."""
-        sel = f"xpath=//*[normalize-space(text())='{name}']/ancestor::tr[1]/td[last()]"
+        """Value cell of a row in the Edit panel's Name/Value grid: the LAST match whose centre is on screen
+        (old hidden windows of earlier cartons are skipped). One JS call, so it is fast."""
         end = time.time() + 15
         while time.time() < end:
             for frame in self.page.frames:
                 try:
-                    vw, vh = frame.evaluate("[window.innerWidth, window.innerHeight]")
-                    loc = frame.locator(sel)
-                    best = None
-                    for i in range(min(loc.count(), 30)):
-                        el = loc.nth(i)
-                        if not el.is_visible():
-                            continue
-                        bb = el.bounding_box()
-                        if bb and 0 <= bb["x"] + bb["width"] / 2 <= vw and 0 <= bb["y"] + bb["height"] / 2 <= vh:
-                            best = el
-                    if best is not None:
-                        return best
+                    el = frame.evaluate_handle(self._JS_CELL, name).as_element()
                 except Exception:
-                    continue
+                    el = None
+                if el is not None:
+                    return el
             self.page.wait_for_timeout(250)
-        self.log.warning(f"    no '{name}' cell is on screen - using the last visible one (may be off screen)")
-        return self.last_visible([sel], timeout=15000)
+        raise RuntimeError(f"'{name}' cell not found on screen in the Edit Packages window. " + self._windows_diag())
 
     _JS_COVER = """e => { const r = e.getBoundingClientRect();
         const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
@@ -856,7 +920,6 @@ class ItemPackingStep(Step):
         click fails the log names the element that covers the cell, so the real cause is visible."""
         last = None
         for attempt in (1, 2, 3):
-            self._wait_mask_gone(10000)
             cell = self._prop_cell(name)
             try:
                 cell.scroll_into_view_if_needed(timeout=3000)
@@ -896,15 +959,14 @@ class ItemPackingStep(Step):
         nnw, nw, gw, tare = self._weights()
 
         self.log.info("14/23 Open the Edit Packages window and expand the right panel (<<)")
-        self.first_visible(EDIT_POPUP, timeout=30000)
-        self.page.wait_for_timeout(1000)
-        if not self._visible(WM_TAB, 1500):
+        self._ensure_edit_window()
+        if not self._wm_open(1500):
             for sel in EXPAND_PANEL:
                 try:
                     self.first_visible([sel], timeout=1500).click()
                 except RuntimeError:
                     continue
-                if self._visible(WM_TAB, 3000):
+                if self._wm_open(3000):
                     break
             else:
                 raise RuntimeError("Could not expand the right panel.\n" + self.dump_inputs())
