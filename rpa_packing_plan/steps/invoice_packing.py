@@ -9,6 +9,7 @@ Crash protection:
 """
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -25,6 +26,63 @@ ALWAYS_ORDER_SELECTION = os.getenv("ALWAYS_ORDER_SELECTION", "0").strip() == "1"
 
 # only exist on the Item Packing page (its 'Bulk Pack' / 'Free Pack' tabs) - same markers PreviewStep uses
 ITEM_PACKING_MARKERS = [":text-is('Bulk Pack')", ":text-is('Free Pack')"]
+
+
+def _lines_of(raw) -> dict:
+    """{po: {line, ...}} from a carton's "lines" ({po: [..]} or 'PO:10+20;PO2:30'); same rules as ItemPackingStep._po_lines."""
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        tmp = {}
+        for part in re.split(r"[;\s]+", raw.strip()):
+            if ":" in part:
+                po, ls = part.split(":", 1)
+                tmp[po.strip()] = re.split(r"[+,|]+", ls)
+        raw = tmp
+    out = {}
+    for po, ls in dict(raw).items():
+        nl = {ItemPackingStep._norm_line(x) for x in ([ls] if isinstance(ls, (str, int)) else ls)}
+        nl.discard("")
+        if str(po).strip() and nl:
+            out[str(po).strip()] = nl
+    return out
+
+
+def check_split_pos(cartons, done_pos=()) -> None:
+    """A PO that is in 2+ cartons (or in an already packed carton AND a remaining one) MUST have its PO lines in the
+    carton file, and a line may belong to one carton only. Otherwise the base class would tick every row of the PO.
+    Pure function (no browser): rpa_worker.py calls it BEFORE login / Order Selection, so a bad carton file fails at once."""
+    count = {}
+    for c in cartons:
+        for p in {p for p in c["pos"] if p}:
+            count[p] = count.get(p, 0) + 1
+    split = {p for p, k in count.items() if k > 1} | (set(done_pos) & set(count))
+    if not split:
+        return
+    missing: dict[str, list] = {}          # po -> carton numbers without lines
+    overlap: list[str] = []
+    used: dict[str, dict] = {}
+    for i, c in enumerate(cartons, 1):
+        no = c.get("no", i)
+        have = _lines_of(c.get("lines"))
+        for p in sorted({p for p in c["pos"] if p} & split):
+            if not have.get(p):
+                missing.setdefault(p, []).append(no)
+                continue
+            for ln in sorted(have[p], key=int):
+                prev = used.setdefault(p, {}).get(ln)
+                if prev is not None:
+                    overlap.append(f"PO {p} line {ln} (cartons {prev} and {no})")
+                used[p][ln] = no
+    if not (missing or overlap):
+        return
+    parts = []
+    if missing:
+        parts.append("PO lines missing for " + "; ".join(f"{p} (carton {', '.join(map(str, n))})" for p, n in missing.items()))
+    if overlap:
+        parts.append("line in 2 cartons: " + "; ".join(overlap))
+    raise RuntimeError("Carton file: split PO needs PO lines, never tick all - " + " | ".join(parts)
+                       + ". Re-queue the packing plan (the 'PO Line Item' column must be found).")
 
 
 class InvoicePackingStep(ItemPackingStep):
@@ -66,34 +124,7 @@ class InvoicePackingStep(ItemPackingStep):
         )
 
     def _check_split_pos(self, cartons, done_pos) -> None:
-        """A PO that is in 2+ cartons (or in an already packed carton AND a remaining one) MUST have its PO lines in
-        the carton file. Without them the base class would tick every row of the PO (= all lines in carton 1).
-        Checked for ALL cartons before anything is packed, so a bad carton file stops the run at once."""
-        count = {}
-        for c in cartons:
-            for p in {p for p in c["pos"] if p}:
-                count[p] = count.get(p, 0) + 1
-        split = {p for p, k in count.items() if k > 1} | (set(done_pos) & set(count))
-        if not split:
-            return
-        used = {}                                              # po -> {line: carton no}
-        problems = []
-        for i, c in enumerate(cartons, 1):
-            self.expect_lines = c.get("lines") or None
-            have = self._po_lines()
-            for p in sorted({p for p in c["pos"] if p} & split):
-                if not have.get(p):
-                    problems.append(f"carton {c.get('no', i)}: PO {p} is in 2+ cartons but has no PO lines")
-                    continue
-                for ln in have[p]:
-                    prev = used.setdefault(p, {}).get(ln)
-                    if prev is not None:
-                        problems.append(f"PO {p} line {ln} is in carton {prev} and carton {c.get('no', i)}")
-                    used[p][ln] = c.get("no", i)
-        self.expect_lines = None
-        if problems:
-            raise RuntimeError("Carton file: split PO needs PO lines (never tick all) - " + "; ".join(problems)
-                               + ". Check the 'PO Line Item' column of the uploaded packing file.")
+        check_split_pos(cartons, done_pos)
 
     def _select_orders(self, pos, selected_before) -> None:
         self.first_visible(ORDER_SELECTION_PAGE, timeout=30000)
