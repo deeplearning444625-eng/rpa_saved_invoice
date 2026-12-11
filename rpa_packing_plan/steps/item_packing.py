@@ -129,7 +129,12 @@ class ItemPackingStep(Step):
             self.first_visible(ROW_CHECK, timeout=20000)
 
         with self.timed("tick_po"):  # ticking the PO rows until Selected Totals > 0
-            if self.cfg.only_pos and TICK_BY_PO:
+            lines = self._po_lines()
+            if lines:
+                shown = "; ".join(f"{po}: line {', '.join(sorted(v, key=int))}" for po, v in lines.items())
+                self.log.info(f"1/23 This PO is split over 2+ cartons - tick by PO LINE: {shown}")
+                self._tick_by_lines(self.cfg.only_pos or "", lines)
+            elif self.cfg.only_pos and TICK_BY_PO:
                 self.log.info(f"1/23 Tick only the PO rows of this carton, PO by PO: {self.cfg.only_pos}")
                 self._tick_only(self.cfg.only_pos)
             elif self.cfg.only_pos:
@@ -179,6 +184,145 @@ class ItemPackingStep(Step):
         self._edit_weights()
         self.log_timing("pkg_plan_weights", time.perf_counter() - t_rest)  # Pkg Code ... UPDATE
         self.log.info("[bold green]Carton packed (UPDATE done)[/bold green]")
+
+    # --- 1b. tick by PO line (a PO that is split over 2+ cartons) ------------------------------
+    @staticmethod
+    def _norm_line(v) -> str:
+        """'10' / '00010' / '10.0' -> '10' (digits only, no leading zeros). '' when there is no number."""
+        d = re.sub(r"\D", "", str(v).split(".")[0])
+        return d.lstrip("0") or ("0" if d else "")
+
+    def _po_lines(self) -> dict:
+        """{po: {line, ...}} of THIS carton, only for POs that are split over 2+ cartons. Empty dict = tick by PO as before.
+        The carton loop (invoice_packing.py) sets `step.expect_lines = {"4502480858": ["10", "20", "30"]}` before
+        pack_carton(), the same way it sets `expect_qty`. A string 'PO:10+20+30;PO2:10' is accepted too."""
+        raw = getattr(self, "expect_lines", None) or getattr(self.cfg, "only_lines", None)
+        if not raw:
+            return {}
+        if isinstance(raw, str):
+            tmp = {}
+            for part in re.split(r"[;\s]+", raw.strip()):
+                if ":" in part:
+                    po, ls = part.split(":", 1)
+                    tmp[po.strip()] = re.split(r"[+,|]+", ls)
+            raw = tmp
+        out = {}
+        for po, ls in dict(raw).items():
+            nl = {self._norm_line(x) for x in ([ls] if isinstance(ls, (str, int)) else ls)}
+            nl.discard("")
+            if str(po).strip() and nl:
+                out[str(po).strip()] = nl
+        return out
+
+    def _avail_rows(self) -> list:
+        """Visible rows of the AVAILABLE grid only (below the 'Available' title; the Planned grid is above it)."""
+        out = []
+        for frame in self.page.frames:
+            try:
+                av = frame.locator(":text-is('Available')")
+                ay = next((av.nth(i).bounding_box()["y"] for i in range(min(av.count(), 5))
+                           if av.nth(i).is_visible()), None)
+                rows = frame.locator(".x-grid3-row")
+                for i in range(min(rows.count(), 500)):
+                    row = rows.nth(i)
+                    if not row.is_visible():
+                        continue
+                    if ay is not None and row.bounding_box()["y"] <= ay:
+                        continue
+                    out.append(row)
+            except Exception:
+                continue
+            if out:
+                break
+        return out
+
+    def _line_col(self):
+        """Column index of the PO line number in the Available grid, read from the header cells next to 'PO #'.
+        None = no such header (then the row's own numbers are searched instead)."""
+        js = """() => {
+            const vis = e => e.offsetParent !== null;
+            const hd = Array.from(document.querySelectorAll('*')).filter(e => e.children.length === 0 && vis(e)
+                && (e.textContent || '').trim() === 'PO #').pop();
+            const tr = hd && hd.closest('tr');
+            return tr ? Array.from(tr.children).map(c => (c.innerText || '').trim()) : [];
+        }"""
+        rx = re.compile(r"^\s*(po\s*)?line(\s*(#|no\.?|nbr|number|item))?\s*$", re.I)
+        heads = []
+        for frame in self.page.frames:
+            try:
+                heads = frame.evaluate(js)
+            except Exception:
+                continue
+            if heads:
+                break
+        for i, h in enumerate(heads):
+            if rx.match(h or ""):
+                self.log.info(f"    PO line column = '{h}' (column {i + 1})")
+                return i
+        self.log.warning(f"No PO-line column header found (headers: {heads}) - matching line numbers inside the row text")
+        return None
+
+    def _tick_by_lines(self, only_pos: str, lines: dict) -> None:
+        """Tick only the rows of the Available grid whose PO is in this carton AND (for a split PO) whose PO line is
+        one of this carton's lines. A PO without an entry in `lines` is ticked on all its lines (like before)."""
+        pos = [p for p in re.split(r"[,\s;]+", only_pos or "") if p]
+        for po in lines:
+            if po not in pos:
+                pos.append(po)
+        self.first_visible(ROW_CHECK, timeout=20000)
+        col = self._line_col()
+        rows = self._avail_rows()
+        if not rows:
+            raise RuntimeError("No rows found in the Available grid")
+        shown, total, _ = self._grid_counts()
+        if shown is not None and total is not None and shown < total:
+            self.log.warning(f"Available grid shows {shown} of {total} rows (paged) - lines on the next page are not seen")
+
+        want, found = set(), {po: set() for po in pos}
+        for idx, row in enumerate(rows):
+            try:
+                cells = [" ".join(t.split()) for t in row.locator("td.x-grid3-cell").all_inner_texts()]
+            except Exception:
+                continue
+            text = " ".join(cells)
+            po = next((p for p in pos if p in text), None)
+            if not po:
+                continue
+            if po in lines:
+                if col is not None and col < len(cells):
+                    cand = {self._norm_line(cells[col])}
+                else:
+                    cand = {self._norm_line(t) for t in re.split(r"\s+", text)}
+                hit = cand & lines[po]
+                if not hit:
+                    continue
+                found[po] |= hit
+            else:
+                found[po].add("*")
+            want.add(idx)
+
+        missing = [f"{po} line {', '.join(sorted(lines[po] - found[po], key=int))}" for po in lines if lines[po] - found[po]]
+        missing += [po for po in pos if po not in lines and not found[po]]
+        if missing:
+            raise RuntimeError("Not found in the Item Packing grid (already planned, wrong line number, or not in this "
+                               f"plan?): {'; '.join(missing)}")
+
+        for idx, row in enumerate(rows):                      # tick the wanted rows, untick leftovers of other lines
+            try:
+                selected = "x-grid3-row-selected" in (row.get_attribute("class") or "")
+                if (idx in want) == selected:
+                    continue
+                row.locator("div.x-grid3-row-checker, [class*='row-checker'], input[type='checkbox']").first.click()
+            except Exception:
+                continue
+        self.log.info(f"    {len(want)} PO line row(s) ticked")
+        if not self._wait_items(5000):
+            raise RuntimeError("Could not tick the PO line rows (Selected Totals still 0)")
+        exp = getattr(self, "expect_qty", None)
+        qty = self._selected_items()
+        if exp and str(exp).isdigit() and qty != int(exp):
+            raise RuntimeError(f"Ticked PO lines give {qty} items but the carton quantity is {exp} - "
+                               "check the PO line numbers of this carton in the packing plan")
 
     # --- 1. tick all ---------------------------------------------------------------------
     def _header_box(self, timeout_ms: int = 6000):
