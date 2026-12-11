@@ -5,8 +5,9 @@ from decimal import Decimal, InvalidOperation
 from core.step import Step
 
 PAGE_MARK = [":text-matches('Item Packing', 'i')"]
+# Automatic retries of ONE carton, recovering on the SAME page (close the popups, continue where it stopped).
 # 0 (default) = NO automatic retry: a carton that fails stops the run with its error, and you rerun it by hand.
-# CARTON_RETRIES=2 in .env turns on recovery ON THE SAME PAGE (close the popups, continue where it stopped).
+# CARTON_RETRIES=2 in .env turns the retries on (up to 2 more tries per carton).
 try:
     CARTON_RETRIES = max(0, int(os.getenv("CARTON_RETRIES", "0").strip() or 0))
 except ValueError:
@@ -197,15 +198,31 @@ class ItemPackingStep(Step):
                 self._edit_range()                  # tick the new range > EDIT
                 self._edit_weights()                # weights > UPDATE
                 self.log_timing("pkg_plan_weights", time.perf_counter() - self._t_rest)  # Pkg Code ... UPDATE
+                if attempt > 1:
+                    self.log.info(f"    carton succeeded on try {attempt}/{CARTON_RETRIES + 1}")
                 self.log.info("[bold green]Carton packed (UPDATE done)[/bold green]")
                 return
             except Exception as e:  # noqa: BLE001
                 msg = str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__
-                if attempt > CARTON_RETRIES or any(f in str(e) for f in FATAL_ERRORS):
+                fatal = any(f in str(e) for f in FATAL_ERRORS)
+                if fatal or attempt > CARTON_RETRIES:
+                    if not fatal and CARTON_RETRIES:
+                        self.log.error(f"[bold red]Carton failed on all {attempt} tries - giving up: {msg}[/bold red]")
                     raise
                 self.log.warning(f"[bold yellow]Carton failed (try {attempt}/{CARTON_RETRIES + 1}): {msg} - "
                                  f"recovering on this page and trying again[/bold yellow]")
-                planned = self._recover(planned)
+                # a failure is often a slow Nexus: be more patient on the next try
+                self._slow = min(SLOW_MAX, max(self._slow, SLOW_FACTOR) * 1.25)
+                try:
+                    self._before_retry()
+                    planned = self._recover(planned)
+                except Exception as re_:  # noqa: BLE001  recovery failing must not skip the remaining tries
+                    self.log.warning(f"    recovery itself failed ({str(re_).splitlines()[0][:120] if str(re_).strip() else type(re_).__name__})"
+                                     " - trying again anyway")
+                self._pause(1000 * attempt)          # growing pause: 1 s, 2 s, ...
+
+    def _before_retry(self) -> None:
+        """Hook: called before every carton retry. InvoicePackingStep refreshes a 'Bad gateway' page here."""
 
     def _tick_and_plan(self, pkg: str) -> None:
         """Steps 1-11: tick the PO rows, Pkg Code, quantity, PLAN > Mixed > Apply To All > Create > Confirm."""
