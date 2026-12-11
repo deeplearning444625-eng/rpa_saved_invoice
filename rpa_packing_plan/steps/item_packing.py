@@ -242,10 +242,17 @@ class ItemPackingStep(Step):
         None = no such header (then the row's own numbers are searched instead)."""
         js = """() => {
             const vis = e => e.offsetParent !== null;
-            const hd = Array.from(document.querySelectorAll('*')).filter(e => e.children.length === 0 && vis(e)
-                && (e.textContent || '').trim() === 'PO #').pop();
+            const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
+            const cells = tr => Array.from(tr.children).map(c => clean(c.innerText));
+            // ExtJS grid header: <tr class="x-grid3-hd-row"><td class="x-grid3-hd"><div class="x-grid3-hd-inner">PO #<a/></div>.
+            // The header <div> has child elements (sort button), so a 'leaf element' search never finds it.
+            const hits = Array.from(document.querySelectorAll('tr.x-grid3-hd-row')).filter(vis)
+                .map(cells).filter(h => h.includes('PO #'));
+            if (hits.length) return hits[hits.length - 1];          // last = Available grid (Planned grid is above)
+            const hd = Array.from(document.querySelectorAll('*')).filter(e => vis(e)
+                && clean(e.innerText) === 'PO #').pop();
             const tr = hd && hd.closest('tr');
-            return tr ? Array.from(tr.children).map(c => (c.innerText || '').trim()) : [];
+            return tr ? cells(tr) : [];
         }"""
         rx = re.compile(r"^\s*(po\s*)?line(\s*(#|no\.?|nbr|number|item))?\s*$", re.I)
         heads = []
