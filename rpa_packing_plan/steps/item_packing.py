@@ -286,7 +286,9 @@ class ItemPackingStep(Step):
         q.press("Tab")  # commit the value
         self._pause(500)
 
-        self._ranges_before = {r for r, _ in self._planned_rows()}  # ranges of earlier cartons
+        rows0 = self._planned_rows()
+        self._ranges_before = {r for r, _ in rows0}  # ranges of earlier cartons
+        self._rows_before = len(rows0)
         self._plan_popup()
         self._settle("plan")
 
@@ -894,8 +896,48 @@ class ItemPackingStep(Step):
         return None
 
     # --- 12-13. Planned grid: tick the range, click EDIT ---------------------------------
+    _JS_PLANNED = """() => {
+        const vis = e => e.offsetParent !== null;
+        const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
+        document.querySelectorAll('[data-rpa-prow]').forEach(e => e.removeAttribute('data-rpa-prow'));
+        // the Planned grid = the visible grid whose header row has a 'Range' cell (found by structure, not by pixels)
+        const heads = Array.from(document.querySelectorAll('tr.x-grid3-hd-row')).filter(vis)
+            .filter(tr => Array.from(tr.children).some(c => clean(c.innerText) === 'Range'));
+        if (!heads.length) return null;
+        const hd = heads[0];
+        const grid = hd.closest('.x-grid3') || hd.closest('.x-grid-panel');
+        if (!grid) return null;
+        const col = Array.from(hd.children).findIndex(c => clean(c.innerText) === 'Range');
+        const sc = grid.querySelector('.x-grid3-scroller');
+        if (sc) sc.scrollTop = sc.scrollHeight;                 // the newest range is at the bottom of a long grid
+        return Array.from(grid.querySelectorAll('.x-grid3-row')).map((r, i) => {
+            r.setAttribute('data-rpa-prow', String(i));
+            const cells = Array.from(r.querySelectorAll('td.x-grid3-cell'));
+            return {i, own: (col >= 0 && cells[col]) ? clean(cells[col].innerText) : '', text: clean(r.innerText)};
+        });
+    }"""
+
     def _planned_rows(self) -> list:
-        """[(range_no, row)] of the Planned grid only (rows between the 'Range' header and the 'Available' title)."""
+        """[(range_no, row)] of the Planned grid only. Found by the grid's structure (the grid that has the 'Range'
+        column), NOT by screen position: with 15+ cartons the Planned grid scrolls inside itself, the newest rows
+        are outside its visible part, and the old position filter dropped them ('could not tell the new range')."""
+        for frame in self.page.frames:
+            try:
+                data = frame.evaluate(self._JS_PLANNED)
+            except Exception:
+                continue
+            if data is None:
+                continue
+            out = []
+            for d in data:
+                no = d["own"] if re.fullmatch(r"\d{3,5}", d["own"]) else next(
+                    (t for t in d["text"].split() if re.fullmatch(r"\d{4}", t)), "")
+                out.append((no, frame.locator(f"[data-rpa-prow='{d['i']}']")))
+            return out
+        return self._planned_rows_by_position()
+
+    def _planned_rows_by_position(self) -> list:
+        """Old method (fallback): rows between the 'Range' header and the 'Available' title, by screen position."""
         out = []
         for frame in self.page.frames:
             try:
@@ -938,7 +980,23 @@ class ItemPackingStep(Step):
                 break
             self.page.wait_for_timeout(250)
 
+        if new_row is None and before:
+            rows = self._planned_rows()
+            top = max((int(n) for n in before if n.isdigit()), default=-1)
+            higher = [(n, r) for n, r in rows if n.isdigit() and int(n) > top]
+            if higher:                                     # 1) a range number bigger than every earlier one
+                no, new_row = max(higher, key=lambda x: int(x[0]))
+                self.log.warning(f"    New range {no} taken as the highest number in the Planned grid")
+            elif len(rows) > getattr(self, "_rows_before", len(rows)):   # 2) one more row than before PLAN
+                no, new_row = rows[-1]
+                self.log.warning(f"    New range taken as the last of {len(rows)} Planned rows (before PLAN: "
+                                 f"{self._rows_before}); its number reads {no or '?'}")
+
         if new_row is not None:
+            try:
+                new_row.scroll_into_view_if_needed(timeout=3000)   # inside the scrolling Planned grid
+            except Exception:
+                pass
             box = new_row.locator("div.x-grid3-row-checker, [class*='row-checker'], input[type='checkbox']").first
             if "x-grid3-row-selected" not in (new_row.get_attribute("class") or ""):   # a 2nd click would UNtick it
                 box.click()
@@ -948,8 +1006,10 @@ class ItemPackingStep(Step):
         else:
             if before or len(self._planned_rows()) > 1:
                 # Carton 2+: the first range belongs to an EARLIER carton. Editing it would overwrite that carton's weights.
+                now = self._planned_rows()
                 raise RuntimeError("Could not tell which range in the Planned grid is the new one "
-                                   f"(earlier ranges: {', '.join(sorted(before)) or 'unreadable'}) - stopped so no earlier carton is edited")
+                                   f"(earlier ranges: {', '.join(sorted(before)) or 'unreadable'}; Planned grid now has "
+                                   f"{len(now)} row(s): {', '.join(n or '?' for n, _ in now)}) - stopped so no earlier carton is edited")
             self.log.warning("Could not tell the new range - ticking the first one (carton 1: it is the only range)")
             box = self.first_visible(RANGE_CHECK, timeout=15000)
             box.click()
