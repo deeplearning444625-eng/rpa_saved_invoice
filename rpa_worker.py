@@ -32,7 +32,7 @@ from core.browser import open_page
 from core.config import Settings
 from core.gateway import refresh_if_gateway_error
 from core.logger import get_logger
-from steps.invoice_packing import InvoicePackingStep, PreviewStep
+from steps.invoice_packing import InvoicePackingStep, PreviewStep, check_split_pos
 from steps.login import LoginStep
 from steps.navigate import NavigateToPackingPlanStep
 from steps.order_search import OrderSelectionStep
@@ -167,6 +167,12 @@ def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool):
         log.error(f"Attempt 1 failed: carton file {cartons_file} could not be read ({e})")
         return False, f"carton file could not be read ({e})", page
 
+    try:  # a split PO without PO lines can never be packed: stop NOW (before login / Order Selection / retries)
+        check_split_pos(cartons)
+    except RuntimeError as e:
+        log.error(str(e))
+        return False, str(e), page
+
     full_cfg = dataclasses.replace(base_cfg, cartons_file=cartons_file, po_number=pos, only_pos="")
     prog_path, rem_path = _progress_paths(base_cfg, cartons_file)
     os.environ[progress.ENV] = str(prog_path)
@@ -217,6 +223,8 @@ def run_job(page, base_cfg: Settings, log, cartons_file: str, first: bool):
             log.error(f"Attempt {n} failed: {last}")
             _screenshot(page, base_cfg, log)
             if "Login failed" in last:  # never re-try a login Nexus rejected / challenged (could lock the account)
+                return False, last, page
+            if last.startswith("Carton file:"):  # bad carton file: a retry gives the same error
                 return False, last, page
             try:
                 page = _settle(page)
