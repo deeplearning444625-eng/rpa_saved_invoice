@@ -91,6 +91,9 @@ class InvoicePackingStep(ItemPackingStep):
             object.__setattr__(self.cfg, "gross_weight", str(c["gw"]))
             object.__setattr__(self.cfg, "only_pos", ",".join(pos) if many else "")
             self.expect_qty = c.get("qty")
+            self.expect_lines = c.get("lines") or None   # {po: [lines]}: a PO split over 2+ cartons -> tick by PO line
+            if self.expect_lines:
+                self.log.info(f"    PO split over cartons - PO lines of this carton: {self.expect_lines}")
 
             self.pack_carton()                 # tick this carton's POs ... 21/23 UPDATE
             mark_carton_done(c)                # saved: a crash on a later carton will NOT redo this one
