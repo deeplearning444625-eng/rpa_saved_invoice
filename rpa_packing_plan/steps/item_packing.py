@@ -106,6 +106,12 @@ def option_regex(pkg: str) -> re.Pattern:
 
 class ItemPackingStep(Step):
     name = "Step 4 - Item Packing"
+    _carton: dict = {}  # per-carton overrides while run_cartons() is running (never mutated, only replaced)
+
+    def _opt(self, key: str):
+        """Value for the carton being packed: the carton's own value (run_cartons) else the .env/cfg value."""
+        v = self._carton.get(key)
+        return v if v not in (None, "") else getattr(self.cfg, key, "")
 
     def run(self):
         """Single carton (orders flow): pack it, go to Order Selection, click Preview."""
@@ -113,9 +119,53 @@ class ItemPackingStep(Step):
         self._go_order_selection()
         return self._click_preview()
 
+    def run_cartons(self, cartons: list):
+        """ALL cartons of one PO (e.g. 1 PO = 2 cartons) in ONE pass: pack carton 1, then carton 2 right away on the
+        same Item Packing page (the Planned grid keeps carton 1, its range is skipped for carton 2), and only then
+        Order Selection > Preview ONCE. No trip back to Order Selection between the cartons.
+
+        cartons = [{"pkg_code": "TAC52", "only_pos": "4502480858", "expect_qty": 60, "expect_lines": ["10", "20"],
+                    "net_weight": "0.2", "gross_weight": "0.8"}, {...carton 2...}]
+        Every key is optional: a missing one falls back to cfg (.env). 'expect_lines' = PO lines of this carton
+        (needed when the same PO is split over the cartons)."""
+        if not cartons:
+            raise RuntimeError("run_cartons: no cartons given")
+        for i, c in enumerate(cartons, 1):  # validate ALL cartons first, before the page is touched
+            self._carton = c
+            try:
+                if not str(self._opt("pkg_code") or "").strip():
+                    raise RuntimeError(f"Carton {i}: no Pkg Code")
+                self._weights()
+            except RuntimeError as e:
+                self._carton = {}
+                raise RuntimeError(f"Carton {i}/{len(cartons)}: {e}") from e
+
+        saved = (getattr(self, "expect_qty", None), getattr(self, "expect_lines", None))
+        try:
+            for i, c in enumerate(cartons, 1):
+                self.log.info(f"[bold cyan]=== Carton {i}/{len(cartons)} (same page, together) ===[/bold cyan]")
+                self._carton = c
+                self.expect_qty = c.get("expect_qty")
+                self.expect_lines = c.get("expect_lines")
+                before = {r for r, _ in self._planned_rows()}
+                self.pack_carton()
+                self._wait_no_mask()
+                self.page.wait_for_timeout(500)
+                new = {r for r, _ in self._planned_rows()} - before
+                if not new:  # the new range must now be in the Planned grid, else carton i+1 would pick a wrong row
+                    raise RuntimeError(f"Carton {i}/{len(cartons)}: no new range in the Planned grid after UPDATE")
+                self.log.info(f"    Carton {i} planned as range {', '.join(sorted(new))}")
+        finally:
+            self._carton = {}
+            self.expect_qty, self.expect_lines = saved
+
+        self._go_order_selection()
+        return self._click_preview()
+
     def pack_carton(self) -> None:
         """Everything for ONE carton: tick POs > Pkg Code > qty > PLAN > range > weights > UPDATE."""
-        pkg = self.cfg.pkg_code.strip()
+        pkg = str(self._opt("pkg_code") or "").strip()
+        only_pos = self._opt("only_pos") or ""
         self._weights()  # validate the weights before touching the page
         if not pkg:
             raise RuntimeError("No Pkg Code. Set PKG_CODE in .env or run: py main.py --pkg TAC52")
@@ -133,13 +183,13 @@ class ItemPackingStep(Step):
             if lines:
                 shown = "; ".join(f"{po}: line {', '.join(sorted(v, key=int))}" for po, v in lines.items())
                 self.log.info(f"1/23 This PO is split over 2+ cartons - tick by PO LINE: {shown}")
-                self._tick_by_lines(self.cfg.only_pos or "", lines)
-            elif self.cfg.only_pos and TICK_BY_PO:
-                self.log.info(f"1/23 Tick only the PO rows of this carton, PO by PO: {self.cfg.only_pos}")
-                self._tick_only(self.cfg.only_pos)
-            elif self.cfg.only_pos:
+                self._tick_by_lines(only_pos, lines)
+            elif only_pos and TICK_BY_PO:
+                self.log.info(f"1/23 Tick only the PO rows of this carton, PO by PO: {only_pos}")
+                self._tick_only(only_pos)
+            elif only_pos:
                 self.log.info("1/23 Tick the header checkbox (all PO rows at once)")
-                self._tick_by_header(self.cfg.only_pos)
+                self._tick_by_header(only_pos)
             else:
                 self.log.info("1/23 Tick all PO rows")
                 self._tick_all()
@@ -795,9 +845,9 @@ class ItemPackingStep(Step):
     def _weights(self):
         """(net_net, net, gross, tare) as strings. Net Net = Net. tare = input gross - net (only used if the page\u0027s own gross is wrong)."""
         try:
-            nw = Decimal(self.cfg.net_weight)
+            nw = Decimal(str(self._opt("net_weight")))
             nnw = nw  # Net Net Weight is always the same as Net Weight
-            gw = Decimal(self.cfg.gross_weight)
+            gw = Decimal(str(self._opt("gross_weight")))
         except InvalidOperation:
             raise RuntimeError("NET_WEIGHT / GROSS_WEIGHT must be numbers, e.g. 0.2 and 0.8")
         tare = gw - nw
