@@ -732,7 +732,11 @@ class ItemPackingStep(Step):
                 self.log.warning("Checkbox did not select the row - clicking the range cell")
                 new_row.locator("td").nth(2).click()
         else:
-            self.log.warning("Could not tell the new range - ticking the first one")
+            if before or len(self._planned_rows()) > 1:
+                # Carton 2+: the first range belongs to an EARLIER carton. Editing it would overwrite that carton's weights.
+                raise RuntimeError("Could not tell which range in the Planned grid is the new one "
+                                   f"(earlier ranges: {', '.join(sorted(before)) or 'unreadable'}) - stopped so no earlier carton is edited")
+            self.log.warning("Could not tell the new range - ticking the first one (carton 1: it is the only range)")
             box = self.first_visible(RANGE_CHECK, timeout=15000)
             box.click()
             if not self._row_selected(2500):
