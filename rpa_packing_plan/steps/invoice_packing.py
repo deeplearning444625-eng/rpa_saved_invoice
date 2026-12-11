@@ -26,6 +26,7 @@ ALWAYS_ORDER_SELECTION = os.getenv("ALWAYS_ORDER_SELECTION", "0").strip() == "1"
 
 # only exist on the Item Packing page (its 'Bulk Pack' / 'Free Pack' tabs) - same markers PreviewStep uses
 ITEM_PACKING_MARKERS = [":text-is('Bulk Pack')", ":text-is('Free Pack')"]
+LOADING_MASK = [":text-matches('^ *Loading Item Pack', 'i')"]
 
 
 def _lines_of(raw) -> dict:
@@ -115,6 +116,11 @@ class InvoicePackingStep(ItemPackingStep):
             except Exception:
                 pass
             if self._now(ITEM_PACKING_MARKERS):
+                # the grid can already show while the 'Loading Item Pack' box still covers the page and eats clicks
+                for _ in range(80):                                   # up to 20 s
+                    if not self._now(LOADING_MASK):
+                        break
+                    self.page.wait_for_timeout(250)
                 return
             refresh_if_gateway_error(self.page, self.log)   # Bad gateway while waiting? refresh, else skipped
             self.page.wait_for_timeout(500)
