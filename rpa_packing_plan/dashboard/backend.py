@@ -326,7 +326,8 @@ def split_po_errors(cartons: list[dict]) -> list[str]:
     Checked at queue time, so the problem shows on the dashboard instead of half way through a run."""
     count = Counter(p for c in cartons for p in set(c["pos"]))
     norm = lambda v: str(v).strip().lstrip("0") or "0"
-    errs: list[str] = []
+    missing: dict[str, list] = {}
+    over: list[str] = []
     used: dict[str, dict[str, str]] = {}
     for c in cartons:
         ln = c.get("lines") or {}
@@ -334,15 +335,18 @@ def split_po_errors(cartons: list[dict]) -> list[str]:
             if count[p] < 2:
                 continue
             if not ln.get(p):
-                errs.append(f"Carton {c['no']}: PO {p} is in {count[p]} cartons but has no PO lines "
-                            f"(fill 'PO Lines', e.g. {p}:10+20+30)")
+                missing.setdefault(p, []).append(str(c["no"]))
                 continue
-            for v in {norm(x) for x in ln[p]}:
+            for v in sorted({norm(x) for x in ln[p]}, key=int):
                 prev = used.setdefault(p, {}).get(v)
                 if prev is not None:
-                    errs.append(f"PO {p} line {v} is in carton {prev} and carton {c['no']}")
+                    over.append(f"PO {p} line {v} is in carton {prev} and carton {c['no']}")
                 used[p][v] = c["no"]
-    return errs
+    errs: list[str] = []
+    if missing:
+        errs.append("PO lines missing for " + "; ".join(f"{p} (carton {', '.join(n)})" for p, n in missing.items())
+                    + " - PO in 2+ cartons needs its lines (queue the packing plan again; 'PO Line Item' column)")
+    return errs + over
 
 
 def split_cartons_two(cartons: list[dict]) -> list[list[dict]]:
