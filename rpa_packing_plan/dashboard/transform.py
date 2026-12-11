@@ -36,12 +36,15 @@ HEADERS = {
     # thing (it holds other codes) and is deliberately NOT matched.
     "cust": ["gpscustomernumber", "gpscustomerno", "gpscustomernum", "gpscustomer", "gpscustno"],
     "country": ["country", "countryname"],
+    # Optional: the PO line number ("PO Line Item"). Only needed when one PO is split over 2+ cartons - the robot then
+    # ticks the PO LINES of the carton instead of the whole PO. ("PO Line Aggregator" is a different column.)
+    "line": ["polineitem", "polineitemno", "polineno", "polinenumber", "lineitem", "poline"],
 }
-OPTIONAL = ("cust", "country")  # no fallback column letter (it moves between files: O in one, P in another)
+OPTIONAL = ("cust", "country", "line")  # no fallback column letter (it moves between files: O in one, P in another)
 FALLBACK_LETTER = {"inv": "G", "po": "H", "qty": "AS", "nw": "AU", "gw": "AV", "size": "AW", "cw": "AX", "ctn": "AY"}
 LABEL = {"inv": "INV. NO.", "po": "PO Number", "qty": "Ordered Quantity", "nw": "NW./KGS.", "gw": "GW./KGS.",
          "size": "CARTONS SIZE", "cw": "CARTON WEIGHT", "ctn": "CARTON NO.",
-         "cust": "Gps Customer Number", "country": "COUNTRY"}
+         "cust": "Gps Customer Number", "country": "COUNTRY", "line": "PO Line Item"}
 REQUIRED = ("po", "nw", "size")
 
 
@@ -72,6 +75,12 @@ def _r1(d: Decimal) -> Decimal:  # 5.39 -> 5.4, 6.43 -> 6.4 (round half up to 0.
 
 def _up1(d: Decimal) -> Decimal:  # 15.165 -> 15.2, 9.1 -> 9.1 (round UP to 0.1 kg; float noise like 9.1000000000000003 is cleaned first)
     return d.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP).quantize(Decimal("0.1"), rounding=ROUND_CEILING)
+
+
+def _line_no(v) -> str:
+    """PO line number as plain digits: '10', 10.0, '00010' -> '10'. '' when the cell has no number."""
+    d = re.sub(r"\D", "", _clean(v).split(".")[0])
+    return d.lstrip("0") or ("0" if d else "")
 
 
 def _uniq(values) -> list[str]:
@@ -122,6 +131,8 @@ def _fill_defaults(found: dict) -> list[str]:
     notes = []
     for key in HEADERS:
         if key not in found and key in OPTIONAL:
+            if key == "line":      # only matters for a PO split over 2+ cartons - that case gives its own error
+                continue
             notes.append(f"'{LABEL[key]}' header not found - the dashboard will show it blank")
         elif key not in found:
             letter = FALLBACK_LETTER[key]
@@ -240,6 +251,7 @@ def parse_packing_plan(raw: bytes, mapping: dict | None = None) -> dict:
                 "size": _clean(val(r, "size")), "size_start": mstart.get((r, col["size"])),
                 "gw": _num(val(r, "gw")), "cw": _num(val(r, "cw")),
                 "cust": _clean(val(r, "cust")), "country": _clean(val(r, "country")).upper(),
+                "line": _line_no(val(r, "line")),
             })
         elif not po:
             nw, qty = _num(once(r, "nw")), _num(once(r, "qty"))
@@ -282,6 +294,15 @@ def parse_packing_plan(raw: bytes, mapping: dict | None = None) -> dict:
     for inv, groups in segs.items():
         cartons = []
         used_no: set[int] = set()
+        # A PO that sits in 2+ cartons of this invoice: each of those cartons must tick only ITS PO lines.
+        po_cartons: dict[str, set[int]] = {}
+        line_owner: dict[tuple, set[int]] = {}
+        for gi, (g_, _s) in enumerate(groups):
+            for x_ in g_:
+                po_cartons.setdefault(x_["po"], set()).add(gi)
+                if x_["line"]:
+                    line_owner.setdefault((x_["po"], x_["line"]), set()).add(gi)
+        split_po = {p_ for p_, s_ in po_cartons.items() if len(s_) > 1}
         for i, (g, sub) in enumerate(groups, 1):
             pos = list(dict.fromkeys(x["po"] for x in g))
             custs, ctrys = _uniq(x["cust"] for x in g), _uniq(x["country"] for x in g)
@@ -300,6 +321,23 @@ def parse_packing_plan(raw: bytes, mapping: dict | None = None) -> dict:
             qty = sum((x["qty"] for x in g if x["qty"] is not None), Decimal(0))
             if sub and sub["qty"] is not None and sub["qty"] != qty:
                 warns.append(f"Qty rows add up to {_fmt(qty)} but the subtotal row says {_fmt(sub['qty'])}")
+            lines: dict[str, list[str]] = {}
+            for p_ in pos:
+                if p_ not in split_po:
+                    continue
+                rows_p = [x for x in g if x["po"] == p_]
+                if "line" not in col:
+                    errs.append(f"PO {p_} is in {len(po_cartons[p_])} cartons but the sheet has no 'PO Line Item' column - "
+                                "the robot cannot tell which lines belong to this carton")
+                elif any(not x["line"] for x in rows_p):
+                    errs.append(f"PO {p_} is in {len(po_cartons[p_])} cartons but some of its rows have no 'PO Line Item' number")
+                else:
+                    ls = _uniq(x["line"] for x in rows_p)
+                    shared = [l_ for l_ in ls if len(line_owner[(p_, l_)]) > 1]
+                    if shared:
+                        errs.append(f"PO {p_} line {', '.join(shared)} is in more than one carton (a line split by quantity) "
+                                    "- not supported")
+                    lines[p_] = ls
             tac = ""
             if not size:
                 errs.append("No carton size in the Excel")
@@ -335,6 +373,7 @@ def parse_packing_plan(raw: bytes, mapping: dict | None = None) -> dict:
                 "gw": _fmt(gw) if gw is not None else "", "gw_src": src, "size": size, "tac": tac,
                 "rows": [g[0]["r"], (sub or g[-1])["r"]], "errors": errs, "warnings": warns,
                 "customer": ", ".join(custs), "country": ", ".join(ctrys),
+                "lines": lines,       # {po: [line, ...]} only for POs split over 2+ cartons, else {}
             })
         total_cartons += len(cartons)
         inv_cust = _uniq(x["cust"] for x in all_po.get(inv, []))
@@ -375,5 +414,6 @@ def to_bot_rows(result: dict, only_ok: bool = False) -> list[dict]:
                 "qty": c["qty"], "size": c["size"], "check": " | ".join(msgs) or "OK",
                 "row_no": c["rows"][0], "only": 1 if many else 0,
                 "customer": inv.get("customer", ""), "country": inv.get("country", ""),
+                "lines": c.get("lines") or {},
             })
     return out
