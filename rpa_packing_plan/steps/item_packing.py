@@ -263,6 +263,21 @@ class ItemPackingStep(Step):
         self.log.warning(f"No PO-line column header found (headers: {heads}) - matching line numbers inside the row text")
         return None
 
+    @staticmethod
+    def _is_ticked(row) -> bool:
+        try:
+            return "x-grid3-row-selected" in (row.get_attribute("class") or "")
+        except Exception:
+            return False
+
+    def _row_ticked(self, row, timeout: int) -> bool:
+        """Wait until the row shows as ticked (selected)."""
+        for _ in range(int(timeout // 250) + 1):
+            if self._is_ticked(row):
+                return True
+            self.page.wait_for_timeout(250)
+        return False
+
     def _tick_by_lines(self, only_pos: str, lines: dict) -> None:
         """Tick only the rows of the Available grid whose PO is in this carton AND (for a split PO) whose PO line is
         one of this carton's lines. A PO without an entry in `lines` is ticked on all its lines (like before)."""
@@ -279,7 +294,7 @@ class ItemPackingStep(Step):
         if shown is not None and total is not None and shown < total:
             self.log.warning(f"Available grid shows {shown} of {total} rows (paged) - lines on the next page are not seen")
 
-        want, found = set(), {po: set() for po in pos}
+        want, found, info = set(), {po: set() for po in pos}, {}
         for idx, row in enumerate(rows):
             try:
                 cells = [" ".join(t.split()) for t in row.locator("td.x-grid3-cell").all_inner_texts()]
@@ -300,8 +315,10 @@ class ItemPackingStep(Step):
                 if not hit:
                     continue
                 found[po] |= hit
+                info[idx] = (po, sorted(hit, key=int)[0])
             else:
                 found[po].add("*")
+                info[idx] = (po, "*")
             want.add(idx)
 
         missing = [f"{po} line {', '.join(sorted(lines[po] - found[po], key=int))}" for po in lines if lines[po] - found[po]]
@@ -310,14 +327,28 @@ class ItemPackingStep(Step):
             raise RuntimeError("Not found in the Item Packing grid (already planned, wrong line number, or not in this "
                                f"plan?): {'; '.join(missing)}")
 
-        for idx, row in enumerate(rows):                      # tick the wanted rows, untick leftovers of other lines
-            try:
-                selected = "x-grid3-row-selected" in (row.get_attribute("class") or "")
-                if (idx in want) == selected:
+        checker = "div.x-grid3-row-checker, [class*='row-checker'], input[type='checkbox']"
+        for idx, row in enumerate(rows):                      # 1) untick leftovers: ticked rows that are NOT this carton's lines
+            if idx not in want and self._is_ticked(row):
+                try:
+                    row.locator(checker).first.click()
+                except Exception:
                     continue
-                row.locator("div.x-grid3-row-checker, [class*='row-checker'], input[type='checkbox']").first.click()
-            except Exception:
+        order = sorted(want, key=lambda i: (info[i][0], int(info[i][1]) if info[i][1].isdigit() else 0))
+        for n, idx in enumerate(order, 1):                    # 2) tick the carton's lines ONE BY ONE, each one checked
+            po, ln = info[idx]
+            label = f"PO {po} line {ln}" if ln != "*" else f"PO {po}"
+            row = rows[idx]
+            if self._is_ticked(row):
+                self.log.info(f"    [{n}/{len(order)}] {label} already ticked")
                 continue
+            for _attempt in (1, 2):
+                row.locator(checker).first.click()
+                if self._row_ticked(row, 2500):
+                    break
+            else:
+                raise RuntimeError(f"Could not tick {label} (the row did not turn selected after 2 clicks)")
+            self.log.info(f"    [{n}/{len(order)}] ticked {label}")
         self.log.info(f"    {len(want)} PO line row(s) ticked")
         if not self._wait_items(5000):
             raise RuntimeError("Could not tick the PO line rows (Selected Totals still 0)")
