@@ -114,6 +114,27 @@ def check_split_pos(cartons, done_pos=()) -> None:
                        + ". Re-queue the packing plan (the 'PO Line Item' column must be found).")
 
 
+def together_with(cartons: list, k: int, selected=()) -> list:
+    """Indexes of the cartons AFTER carton k that run in the same pass as carton k: their POs are all selected
+    already (by `selected` + carton k's POs + the cartons in between), so no Order Selection comes between them."""
+    have = set(selected) | {p for p in cartons[k]["pos"] if p}
+    out = []
+    for j in range(k + 1, len(cartons)):
+        pj = {p for p in cartons[j]["pos"] if p}
+        if not pj or not pj <= have:
+            break
+        out.append(j)
+    return out
+
+
+def carton_label(cartons: list, k: int, off: int, total: int, selected=()) -> str:
+    """'3/22' or, when carton k runs together with the next ones, '3 & 4/22' / '3, 4 & 5/22'."""
+    nos = [k + off + 1] + [j + off + 1 for j in together_with(cartons, k, selected)]
+    if len(nos) == 1:
+        return f"{nos[0]}/{total}"
+    return f"{', '.join(map(str, nos[:-1]))} & {nos[-1]}/{total}"
+
+
 class InvoicePackingStep(ItemPackingStep):
     name = "Step 4 - Item Packing (every carton of the invoice, then Preview)"
 
@@ -189,7 +210,7 @@ class InvoicePackingStep(ItemPackingStep):
         if self.resume:
             first = [p for p in cartons[0]["pos"] if p]
             self.log.info(f"[bold yellow]Resume: {off} carton(s) already packed - Order Selection for carton "
-                          f"{1 + off}/{n + off} ({len(first)} PO)[/bold yellow]")
+                          f"{carton_label(cartons, 0, off, n + off, done_pos)} ({len(first)} PO)[/bold yellow]")
             self._gateway_ok()
             self._go_order_selection()
             self._gateway_ok()
@@ -200,7 +221,12 @@ class InvoicePackingStep(ItemPackingStep):
             self._wait_item_packing()          # be sure we are on the Item Packing page before filling it
             pos = [p for p in c["pos"] if p]
             self.more_cartons = i < n          # a next carton exists -> Preview is not allowed yet
-            self.log.info(f"[bold]=== Carton {i + off}/{n + off} (no {c.get('no', i + off)}) - {c['pkg']} - {len(pos)} PO ===[/bold]")
+            sel_before = done_pos | {p for cc in cartons[:i - 1] for p in cc["pos"] if p}
+            tog = [] if ALWAYS_ORDER_SELECTION else together_with(cartons, i - 1, sel_before)
+            joined = (i > 1 and not ALWAYS_ORDER_SELECTION and bool(pos) and set(pos) <= sel_before)
+            extra = (f" - together with carton {', '.join(str(j + off + 1) for j in tog)}" if tog and not joined
+                     else " - same page as the carton before (no Order Selection)" if joined else "")
+            self.log.info(f"[bold]=== Carton {i + off}/{n + off} (no {c.get('no', i + off)}) - {c['pkg']} - {len(pos)} PO{extra} ===[/bold]")
             # the base class reads its inputs from cfg (frozen dataclass -> same trick main.py uses)
             object.__setattr__(self.cfg, "pkg_code", c["pkg"])
             object.__setattr__(self.cfg, "net_weight", str(c["nw"]))
@@ -227,7 +253,8 @@ class InvoicePackingStep(ItemPackingStep):
                 else:                          # new PO(s) needed: back to Order Selection for the next one
                     self._go_order_selection() # 22/23 left menu > Order Selection
                     self._gateway_ok()
-                    self.log.info(f"Carton {i + off}/{n + off} done - Order Selection for carton {i + off + 1}/{n + off} ({len(nxt)} PO)")
+                    lbl = carton_label(cartons, i, off, n + off, earlier)   # i = index of the NEXT carton
+                    self.log.info(f"Carton {i + off}/{n + off} done - Order Selection for carton {lbl} ({len(nxt)} PO, together)")
                     self._select_orders(nxt, len(earlier))   # earlier cartons stay selected
             else:                              # LAST carton: no Order Selection (22/23) - Preview on this same page
                 self.log.info(f"Carton {i + off}/{n + off} done - last carton, Preview on this same page")
