@@ -99,6 +99,13 @@ def _parse_raw(bk, raw: bytes) -> dict:
     return res
 
 
+def _lines_txt(lines) -> str:
+    """'4502480858: 10,20,30' for a carton that holds only some lines of a PO (the PO is split over 2+ cartons)."""
+    if not lines:
+        return ""
+    return "; ".join(f"{po}: {','.join(str(x) for x in ls)}" for po, ls in dict(lines).items())
+
+
 def _cartons_df(res: dict, only_problems: bool) -> pd.DataFrame:
     rows = []
     for inv in res["invoices"]:
@@ -108,6 +115,7 @@ def _cartons_df(res: dict, only_problems: bool) -> pd.DataFrame:
                 continue
             rows.append({
                 "invoice": inv["invoice"], "carton": str(c["no"]), "POs": len(c["pos"]),
+                "PO lines": _lines_txt(c.get("lines")),
                 "size": c["size"], "TAC": c["tac"], "qty": c["qty"], "NW": c["nw"], "GW": c["gw"],
                 "check": ("❌ " + "; ".join(c["errors"])) if bad else
                          (("⚠️ " + "; ".join(c["warnings"])) if c["warnings"] else "✅ OK"),
@@ -279,7 +287,7 @@ def _render_create(other_busy: bool = False):
                     rows = st.session_state.get("pk_tpl_rows", [])
                     st.success(f"{len(rows)} row(s) read - rows with the same Invoice No. are the cartons of one invoice")
                     st.dataframe(pd.DataFrame([{k: r.get(k, "") for k in
-                                                ("invoice", "carton", "po", "pkg", "nw", "gw", "customer", "country")}
+                                                ("invoice", "carton", "po", "lines", "pkg", "nw", "gw", "customer", "country")}
                                                for r in rows]), hide_index=True, use_container_width=True)
                     if st.button(f"➕ Queue {len(rows)} row(s)", type="primary", key="pk_queue_tpl",
                                  disabled=busy or other_busy or not rows):
@@ -303,9 +311,11 @@ def _render_create(other_busy: bool = False):
                 f3, f4 = st.columns(2)
                 m_nw = f3.text_input("Net weight kg (default 0.2)")
                 m_gw = f4.text_input("Gross weight kg (default 0.8)")
+                m_lines = st.text_input("PO lines (only if a PO is split over 2+ cartons)", placeholder="4502480858:10+20+30")
                 if st.form_submit_button("Add to queue", disabled=busy or other_busy):
                     row = {"po": bk.clean_cell(m_po), "pkg": bk.clean_cell(m_pkg), "nw": bk.clean_cell(m_nw),
-                           "gw": bk.clean_cell(m_gw), "row_no": None}
+                           "gw": bk.clean_cell(m_gw), "row_no": None,
+                           "lines": bk.clean_cell(m_lines)}
                     err = bk.validate(row["po"], row["pkg"], row["nw"], row["gw"], "")
                     if err:
                         st.error(err)
@@ -493,8 +503,8 @@ def _render_create(other_busy: bool = False):
                 with t_cart:
                     if j["cartons"]:
                         st.dataframe(pd.DataFrame([{"carton": c.get("no"), "POs": len(c.get("pos", [])),
-                                                    "pkg": c.get("pkg"), "NW": c.get("nw"), "GW": c.get("gw"),
-                                                    "qty": c.get("qty")} for c in j["cartons"]]),
+                                                    "PO lines": _lines_txt(c.get("lines")), "pkg": c.get("pkg"), "NW": c.get("nw"),
+                                                    "GW": c.get("gw"), "qty": c.get("qty")} for c in j["cartons"]]),
                                      hide_index=True, use_container_width=True)
                     else:
                         st.caption("No carton data.")
