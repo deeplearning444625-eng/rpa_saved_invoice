@@ -16,6 +16,7 @@ from steps.find_order import FindOrderStep
 from steps.item_packing import ItemPackingStep
 from steps.invoice_packing import InvoicePackingStep
 from steps.validate_approve import ValidateApproveStep
+from steps.cancel_old_plans import CancelOldPlansStep
 
 # Errors that retrying can never fix - stop immediately.
 FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO number", "No Pkg Code", "not found in the dropdown", "No order found", "not found in the Item Packing grid", "Carton file", "No orders found", "Login failed", "has been closed", "closed",
@@ -23,7 +24,7 @@ FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO numbe
          "Validate was clicked", "Approve was clicked", "Validate button", "Approve button",
          "PDF step failed",
          # cancel flow: the plan may already be deleted, never click Cancel again on a retry
-         "Cancel was clicked", "NOT cancelled")
+         "Cancel was clicked", "NOT cancelled", "Cancel Document")
 
 # Add future steps here, in order.
 # Flows: pick with --flow. "orders" is the default.
@@ -36,6 +37,8 @@ FLOWS = {
     # validate an EXISTING plan: Login > Applications > Orders > search ONE PO of the invoice > open the order > open the
     # Packing Plan (--plan, else the first plan with status New) > Validate [> Approve with --approve]
     "validate": [LoginStep, FindOrderStep, ValidateApproveStep],
+    # cancel EVERY plan of the order except the last one (bottom row); an order with only 1 plan is skipped
+    "cancel-old": [LoginStep, CancelOldPlansStep],
 }
 
 
@@ -64,6 +67,9 @@ def main() -> int:
     ap.add_argument("--cancel", action="store_true",
                     help="validate flow: CANCEL (delete) the Packing Plan instead of validating it "
                          "(toolbar Cancel > Cancel Document). Cannot be combined with --approve / --pdf-dir / --pdf-only")
+    ap.add_argument("--cancel-old", action="store_true",
+                    help="cancel ALL Packing Plans of the order from the top row down, but KEEP the last one "
+                         "(an order with only 1 plan is skipped). Cannot be combined with --cancel / --approve / --pdf-*")
     ap.add_argument("--fresh", action="store_true", help="ignore saved session")
     args = ap.parse_args()
 
@@ -71,6 +77,11 @@ def main() -> int:
         print("--pdf-only needs --pdf-dir")
         return 2
 
+    if args.cancel_old:
+        if args.cancel or args.approve or args.pdf_dir or args.pdf_only or args.plan or args.flow not in (None, "cancel-old"):
+            print("--cancel-old cannot be combined with --cancel, --approve, --pdf-dir, --pdf-only, --plan or another --flow")
+            return 2
+        args.flow = "cancel-old"
     if args.cancel:
         if args.flow not in (None, "validate"):
             print("--cancel only works with the validate flow")
@@ -160,6 +171,9 @@ def main() -> int:
                     except Exception:
                         log.error("Could not take a screenshot (the browser window was closed?)")
                     raise
+            if flow == "cancel-old" and CancelOldPlansStep.skipped:
+                log.info("[bold yellow]Skipped - the order has only 1 Packing Plan (nothing to cancel)[/bold yellow]")
+                return 3
             if flow == "validate" and ValidateApproveStep.skipped:
                 log.info("[bold yellow]Skipped - no Cancel button on the plan[/bold yellow]" if args.cancel else "[bold yellow]Skipped - no Validate / Approve button on the plan[/bold yellow]")
                 return 3          # 3 = skipped (not a failure)
