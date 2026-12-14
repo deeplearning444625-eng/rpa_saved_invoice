@@ -146,15 +146,9 @@ class FindOrderStep(NavigateToPackingPlanStep):
     name = "Step 2 - Find order (Orders > PO > Apply > icon > Plan/Shipment > Add/Remove)"
     stop_at_plan = False   # main.py sets True for the validate flow: stop on the plan page, no Add/Remove (7/7 = Validate > Approve)
 
-    def run(self):
+    def _to_order_folder(self, po: str) -> None:
+        """Steps 1-5: Applications > Orders > PO > Apply > row icon -> the Order Folder page of the PO is open."""
         page = self.page
-        pos = [p for p in re.split(r"[,\s;]+", self.cfg.po_number) if p]
-        if not pos:
-            raise RuntimeError("No PO number. Set PO_NUMBER in .env or run: py main.py --po 4502361398")
-        po = pos[0]
-        if len(pos) > 1:
-            self.log.warning(f"Orders search takes one PO at a time - using {po}")
-
         page.wait_for_load_state("domcontentloaded")
 
         self.log.info("1/7 Click Applications")
@@ -185,6 +179,15 @@ class FindOrderStep(NavigateToPackingPlanStep):
         self.log.info("5/7 Click search icon on the order row")
         with self.timed("open_folder"):  # icon clicked -> Order Folder page open
             self._open_folder(po)
+
+    def run(self):
+        pos = [p for p in re.split(r"[,\s;]+", self.cfg.po_number) if p]
+        if not pos:
+            raise RuntimeError("No PO number. Set PO_NUMBER in .env or run: py main.py --po 4502361398")
+        po = pos[0]
+        if len(pos) > 1:
+            self.log.warning(f"Orders search takes one PO at a time - using {po}")
+        self._to_order_folder(po)
 
         self.log.info("6/7 Click Plan/Shipment number")
         # Polls until the Order Folder page's plan table shows up (up to 40 s).
