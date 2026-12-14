@@ -848,7 +848,8 @@ def _last_run(bk, invoice: str) -> dict | None:
         return dict(h, plan=h.get("plan") or _plan_from_log(bk, invoice), pos=h.get("pos") or _pos_from_log(bk, invoice))
     lp = bk.JOB_LOGS / f"validate_{_safe(invoice)}.log"
     try:
-        if lp.exists() and "All steps completed" in lp.read_text("utf-8", errors="replace"):
+        lt_ = lp.read_text("utf-8", errors="replace") if lp.exists() else ""
+        if lt_ and "All steps completed" in lt_ and "Packing Plan cancelled" not in lt_:
             return {"when": datetime.fromtimestamp(lp.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
                     "status": "done", "mode": "earlier run", "plan": _plan_from_log(bk, invoice),
                     "pos": _pos_from_log(bk, invoice)}
@@ -867,13 +868,14 @@ class _ValRunner:
         self.stop_flag = False
         self.proc = None
 
-    def start(self, bk, items: list[dict], approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False):
+    def start(self, bk, items: list[dict], approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False,
+              cancel: bool = False):
         with self.lock:
             if self.running:
                 return
             self.items = [dict(i, status="queued", message="", seconds="") for i in items]
             self.running, self.stop_flag = True, False
-        threading.Thread(target=self._loop, args=(bk, approve, headless, pdf_dir, pdf_only), daemon=True).start()
+        threading.Thread(target=self._loop, args=(bk, approve, headless, pdf_dir, pdf_only, cancel), daemon=True).start()
 
     def stop(self):
         with self.lock:
@@ -889,7 +891,7 @@ class _ValRunner:
         with self.lock:
             it.update(kw)
 
-    def _loop(self, bk, approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False):
+    def _loop(self, bk, approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False, cancel: bool = False):
         try:
             try:
                 bk.ensure_bot_deps(lambda *_: None)
@@ -906,14 +908,17 @@ class _ValRunner:
                 cmd = [sys.executable, "-u", str(bk.ROOT / "main.py"), "--flow", "validate", "--po", it["po"]]
                 if it.get("plan"):
                     cmd += ["--plan", it["plan"]]
-                if approve:
-                    cmd.append("--approve")
+                if cancel:                      # cancel mode: only Cancel > Cancel Document (no Approve / PDF)
+                    cmd.append("--cancel")
+                else:
+                    if approve:
+                        cmd.append("--approve")
+                    if pdf_dir:
+                        cmd += ["--pdf-dir", pdf_dir, "--invoice", it.get("pdf_name") or it["invoice"]]
+                    if pdf_only:
+                        cmd.append("--pdf-only")
                 if headless:
                     cmd.append("--headless")
-                if pdf_dir:
-                    cmd += ["--pdf-dir", pdf_dir, "--invoice", it.get("pdf_name") or it["invoice"]]
-                if pdf_only:
-                    cmd.append("--pdf-only")
                 log_path = bk.JOB_LOGS / f"validate_{re.sub(r'[^A-Za-z0-9_.-]', '_', it['invoice'])}.log"
                 t0, last_err = time.monotonic(), ""
                 try:
@@ -947,7 +952,13 @@ class _ValRunner:
                 if self.stop_flag and rc != 0:
                     self._set(it, status="stopped", message="Stopped", seconds=secs)
                 elif rc == 3:
-                    self._set(it, status="skipped", seconds=secs, message="Skipped - no Validate / Approve button on the plan")
+                    self._set(it, status="skipped", seconds=secs,
+                              message="Skipped - no Cancel button on the plan" if cancel
+                              else "Skipped - no Validate / Approve button on the plan")
+                elif rc == 0 and cancel:
+                    msg = "Cancelled (plan deleted)"
+                    self._set(it, status="cancelled", seconds=secs, message=msg)
+                    _hist_add(it["invoice"], "cancelled", msg, it.get("plan_no", ""), it.get("plan_pos"))
                 elif rc == 0:
                     if pdf_only:
                         msg = "PDF saved"
@@ -967,7 +978,7 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
-_VAL_RUNNER_VERSION = 6   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+_VAL_RUNNER_VERSION = 7   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
 
 
 @st.cache_resource
@@ -1027,7 +1038,7 @@ def _read_validate_list(raw: bytes):
 
 
 VAL_ICON = {"queued": "⏳ queued", "running": "🟢 running", "done": "✅ done", "failed": "❌ failed", "stopped": "⏹ stopped",
-            "skipped": "⏭ skipped"}
+            "skipped": "⏭ skipped", "cancelled": "🗑 cancelled"}
 
 
 def _render_validate(other_busy: bool = False):
@@ -1049,6 +1060,7 @@ def _render_validate(other_busy: bool = False):
     except Exception as e:  # noqa: BLE001
         st.error(f"The Packing Plan engine could not start: {e}")
         return
+    engine_has_cancel = "--cancel" in main_py.read_text("utf-8", errors="replace")
     vr = _val_runner()
     running = vr.running
     blocked = (bk.runner.state() != "idle") or other_busy
@@ -1150,15 +1162,28 @@ def _render_validate(other_busy: bool = False):
                 items.append({"invoice": _cell(r["invoice"]), "po": po, "plan": _cell(r["plan"]),
                               "base": e.get("base", _cell(r["invoice"])), "pdf_name": e.get("pdf", _cell(r["invoice"]))})
 
-    pdf_only = st.checkbox("Only save PDF (plan is already validated / approved)", value=False, disabled=running,
-                           key="pk_v_pdfonly", help="Skips Validate and Approve - just Print / PDF > Print This Page > PDF.")
-    do_pdf = pdf_only or st.checkbox("Also save the Packing Plan as PDF", value=False, disabled=running, key="pk_v_pdf",
-                                     help="Nexus: Print / PDF > Print This Page. Saved as <invoice>.pdf")
+    do_cancel = st.checkbox("Cancel (delete) these Packing Plans instead of validating", value=False,
+                            disabled=running or not engine_has_cancel, key="pk_v_cancel",
+                            help="Nexus: Cancel > Cancel Document (option 'Delete this Packing Plan.'). The plan is deleted - "
+                                 "use it to remove wrong plans before you create them again.")
+    if not engine_has_cancel:
+        st.caption("Cancel needs the new `main.py` and `steps/validate_approve.py` in `rpa_packing_plan/`.")
+    cancel_ok = False
+    if do_cancel:
+        st.error("Cancel DELETES the Packing Plan in Nexus (Cancel > Cancel Document > Delete this Packing Plan). "
+                 "It cannot be undone. Try one invoice first.")
+        cancel_ok = st.checkbox(f"Yes, I'm sure - delete {len(items)} Packing Plan(s)", value=False,
+                                disabled=running, key="pk_v_cancel_ok")
+    pdf_only = (not do_cancel) and st.checkbox("Only save PDF (plan is already validated / approved)", value=False,
+                                               disabled=running, key="pk_v_pdfonly",
+                                               help="Skips Validate and Approve - just Print / PDF > Print This Page > PDF.")
+    do_pdf = (not do_cancel) and (pdf_only or st.checkbox("Also save the Packing Plan as PDF", value=False, disabled=running,
+                                                          key="pk_v_pdf", help="Nexus: Print / PDF > Print This Page. Saved as <invoice>.pdf"))
     pdf_dir = ""
     if do_pdf:
         pdf_dir = st.text_input("PDF folder", value=str(PK_DIR / "pdf_out"), disabled=running, key="pk_v_pdfdir").strip()
     do_approve = False
-    if not pdf_only:
+    if not pdf_only and not do_cancel:
         do_approve = st.checkbox("Also click Approve after Validate", value=False, disabled=running, key="pk_v_approve",
                                  help="Off: the robot stops after Validate. On: it also clicks Approve - final in Nexus.")
     if do_approve:
@@ -1166,15 +1191,18 @@ def _render_validate(other_busy: bool = False):
     settings = bk.load_settings()
     headless = (not IS_WINDOWS) or bool(settings.get("headless"))
     c1, c2 = st.columns(2)
-    label = f"▶ Save PDF for {len(items)} invoice(s)" if pdf_only else f"▶ Validate {len(items)} invoice(s)"
+    label = (f"🗑 Cancel {len(items)} Packing Plan(s)" if do_cancel else
+             f"▶ Save PDF for {len(items)} invoice(s)" if pdf_only else f"▶ Validate {len(items)} invoice(s)")
     if c1.button(label, type="primary", key="pk_v_start", use_container_width=True,
-                 disabled=running or blocked or not items or not bk.env_status()["credentials"] or (do_pdf and not pdf_dir)):
-        job = dict(items=items, approve=do_approve, headless=headless, pdf_dir=pdf_dir if do_pdf else "", pdf_only=pdf_only)
-        if any(_last_run(bk, i["invoice"]) for i in items):
+                 disabled=running or blocked or not items or not bk.env_status()["credentials"] or (do_pdf and not pdf_dir)
+                 or (do_cancel and not cancel_ok)):
+        job = dict(items=items, approve=do_approve, headless=headless, pdf_dir=pdf_dir if do_pdf else "", pdf_only=pdf_only,
+                   cancel=do_cancel)
+        if not do_cancel and any(_last_run(bk, i["invoice"]) for i in items):
             st.session_state["pk_v_pending"] = job          # ask first - see the confirmation box below
         else:
             st.session_state.pop("pk_v_pending", None)
-            vr.start(bk, job["items"], job["approve"], job["headless"], job["pdf_dir"], job["pdf_only"])
+            vr.start(bk, job["items"], job["approve"], job["headless"], job["pdf_dir"], job["pdf_only"], job.get("cancel", False))
             st.rerun()
     if c2.button("■ Stop", key="pk_v_stop", use_container_width=True, disabled=not running):
         vr.stop()
@@ -1196,12 +1224,12 @@ def _render_validate(other_busy: bool = False):
             if b1.button(f"▶ Run all {len(pend['items'])} again", key="pk_v_go_all", use_container_width=True,
                          disabled=blocked):
                 st.session_state.pop("pk_v_pending", None)
-                vr.start(bk, pend["items"], pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"])
+                vr.start(bk, pend["items"], pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"], pend.get("cancel", False))
                 st.rerun()
             if b2.button(f"⏭ Skip already-run, run {len(fresh)} new", key="pk_v_go_new", use_container_width=True,
                          disabled=blocked or not fresh):
                 st.session_state.pop("pk_v_pending", None)
-                vr.start(bk, fresh, pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"])
+                vr.start(bk, fresh, pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"], pend.get("cancel", False))
                 st.rerun()
             if b3.button("✖ Cancel", key="pk_v_go_no", use_container_width=True):
                 st.session_state.pop("pk_v_pending", None)
@@ -1211,8 +1239,9 @@ def _render_validate(other_busy: bool = False):
         view = [dict(i) for i in vr.items]
     if view:
         n_done = sum(i["status"] == "done" for i in view)
-        st.progress(sum(i["status"] in ("done", "failed", "stopped", "skipped") for i in view) / len(view),
-                    text=f"{n_done} done · {sum(i['status'] == 'skipped' for i in view)} skipped · "
+        st.progress(sum(i["status"] in ("done", "failed", "stopped", "skipped", "cancelled") for i in view) / len(view),
+                    text=f"{n_done} done · {sum(i['status'] == 'cancelled' for i in view)} cancelled · "
+                         f"{sum(i['status'] == 'skipped' for i in view)} skipped · "
                          f"{sum(i['status'] == 'failed' for i in view)} failed · {len(view)} total")
         st.dataframe(pd.DataFrame([{"invoice": i["invoice"], "PO": i["po"], "plan": i.get("plan_no") or i["plan"],
                                     "status": VAL_ICON.get(i["status"], i["status"]), "seconds": i["seconds"],
