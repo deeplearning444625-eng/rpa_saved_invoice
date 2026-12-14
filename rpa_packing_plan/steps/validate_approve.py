@@ -6,6 +6,10 @@ Runs AFTER the Preview step (the page must show the Packing Plan - Preview toolb
 Links | Validate | Cancel | Edit | Refresh Order | Excel | Print / PDF).
 Safe to run again: if the plan is already validated (Approve is showing) Validate is skipped.
 
+Cancel mode: with cancel = True (main.py: --flow cancel) the robot skips Validate/Approve/PDF and clicks the toolbar
+Cancel button on the Preview page (confirming the Nexus "are you sure" box), then checks the plan is cancelled.
+It never cancels unless cancel = True, and a plan that has no Cancel button (already cancelled) is SKIPPED.
+
 Optional PDF (main.py sets pdf_dir / pdf_name / pdf_only): after Validate/Approve the robot clicks
 Print / PDF > Print This Page and saves the "Packing Plan - Print Options" page as <pdf_dir>/<pdf_name>.pdf.
 With pdf_only it skips Validate/Approve and only saves the PDF (for plans that are already approved).
@@ -47,10 +51,19 @@ class ValidateApproveStep(Step):
     pdf_name = ""      # main.py: file name (invoice no.)
     pdf_only = False   # main.py: True -> skip Validate/Approve, only save the PDF
     combine_name = "Packing_Plans_COMBINED"   # main.py --combine-name; "" = do not build the combined PDF
+    cancel = False     # main.py: True -> only CANCEL the plan (toolbar Cancel button); no Validate/Approve/PDF
+    back_to_applications = True   # after a cancel click Applications so the next invoice starts from the menu
     skipped = False    # set True when the plan has neither Validate nor Approve (main.py then exits with code 3)
 
     VALIDATE = _btn("Validate")
     APPROVE = _btn("Approve")
+    CANCEL = _btn("Cancel")
+    # "Cancel Document" pop-up (Notes optional, option "Delete this Packing Plan." pre-selected).
+    # text-is = exact text, so the neighbour button "Do NOT Cancel Document" is never matched.
+    CANCEL_CONFIRM = _btn("Cancel Document")
+    # top-bar link used to go back to the Applications menu (the loop over the next invoice starts there)
+    APPLICATIONS = ['a:text-is("Applications")', '[role="menuitem"]:text-is("Applications")',
+                    'button:text-is("Applications")', 'span:text-is("Applications")']
     PRINT = ['button:has-text("Print / PDF")', 'a:has-text("Print / PDF")', '[role="button"]:has-text("Print / PDF")']
     PREVIEW_TAB = ['a:text-is("Preview")', '[role="tab"]:text-is("Preview")', 'li:text-is("Preview")', 'span:text-is("Preview")']
     # "Sign" pop-up that Nexus shows after Approve ("By clicking OK, you acknowledge signing the document")
@@ -150,6 +163,62 @@ class ValidateApproveStep(Step):
         self.log.info("Sign pop-up: clicking OK")
         ok.click()
         self.page.wait_for_load_state("domcontentloaded")
+
+    # ---- Cancel the packing plan -----------------------------------------
+    def _toolbar_cancel(self):
+        """The toolbar Cancel button (Links | Validate | Cancel | Edit ...), or None. Only looked for on the main page,
+        so a 'Cancel' inside a pop-up (Sign / confirm box) is never mistaken for it."""
+        for sel in self.CANCEL:
+            try:
+                loc = self.page.main_frame.locator(sel)
+                for i in range(min(loc.count(), 10)):
+                    if loc.nth(i).is_visible():
+                        return loc.nth(i)
+            except Exception:
+                continue
+        return None
+
+    def _cancel_plan(self) -> None:
+        with self.timed("cancel"):
+            btn = self._toolbar_cancel()
+            if btn is None:
+                type(self).skipped = True
+                self.log.info("SKIPPED: no Cancel button on this plan (already cancelled, or not cancellable) - "
+                              f"nothing done.\n{self.page_text(300)}")
+                return
+            self.log.info("Cancel mode: clicking Cancel")
+            btn.click()
+            self.page.wait_for_load_state("domcontentloaded")
+            # "Cancel Document" pop-up: leave the default option (Delete this Packing Plan.) and click Cancel Document
+            try:
+                ok = self.first_visible(self.CANCEL_CONFIRM, timeout=15000)
+            except RuntimeError:
+                raise RuntimeError("Cancel was clicked but the 'Cancel Document' pop-up never appeared.\n"
+                                   f"{self.page_text(400)}") from None
+            self.log.info("Cancel Document pop-up: clicking Cancel Document")
+            ok.click()
+            self.page.wait_for_load_state("domcontentloaded")
+            # success = Validate/Approve are gone or the page says cancelled
+            done = False
+            waited = 0
+            while waited < 30000 and not done:
+                self.ensure_active()
+                txt = self._plan_text_all()
+                done = (not self._visible(self.VALIDATE + self.APPROVE)) or bool(re.search(r"cancell?ed", txt, re.I))
+                if not done:
+                    self.page.wait_for_timeout(500)
+                    waited += 500
+            if not done:
+                raise RuntimeError("Cancel was clicked but the plan still shows Validate / Approve - "
+                                   f"it was NOT cancelled.\n{self.page_text(600)}")
+        self.log.info("Packing Plan cancelled")
+        if self.back_to_applications:
+            try:
+                self.first_visible(self.APPLICATIONS, timeout=10000).click()
+                self.page.wait_for_load_state("domcontentloaded")
+                self.log.info("Back on Applications - ready for the next invoice")
+            except Exception as e:
+                self.log.info(f"Could not click Applications ({e}) - the next invoice step navigates itself")
 
     # ---- 9. Print / PDF > Print This Page > PDF file ---------------------
     def _find_print_frame(self, timeout_ms: int):
@@ -308,6 +377,10 @@ class ValidateApproveStep(Step):
 
         self._open_preview_tab()   # plan opened on Identification / Item Packing ... -> go to Preview first
         self._log_plan_number()
+
+        if self.cancel:          # cancel mode: nothing else is done
+            self._cancel_plan()
+            return
 
         if not self.pdf_only and not self._visible(self.VALIDATE + self.APPROVE):
             # a plan needs Validate, Approve or both to continue; with neither there is nothing to do -> SKIP it
