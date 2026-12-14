@@ -869,13 +869,13 @@ class _ValRunner:
         self.proc = None
 
     def start(self, bk, items: list[dict], approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False,
-              cancel: bool = False):
+              cancel: bool = False, cancel_old: bool = False):
         with self.lock:
             if self.running:
                 return
             self.items = [dict(i, status="queued", message="", seconds="") for i in items]
             self.running, self.stop_flag = True, False
-        threading.Thread(target=self._loop, args=(bk, approve, headless, pdf_dir, pdf_only, cancel), daemon=True).start()
+        threading.Thread(target=self._loop, args=(bk, approve, headless, pdf_dir, pdf_only, cancel, cancel_old), daemon=True).start()
 
     def stop(self):
         with self.lock:
@@ -891,7 +891,8 @@ class _ValRunner:
         with self.lock:
             it.update(kw)
 
-    def _loop(self, bk, approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False, cancel: bool = False):
+    def _loop(self, bk, approve: bool, headless: bool, pdf_dir: str = "", pdf_only: bool = False, cancel: bool = False,
+              cancel_old: bool = False):
         try:
             try:
                 bk.ensure_bot_deps(lambda *_: None)
@@ -906,9 +907,11 @@ class _ValRunner:
                     continue
                 self._set(it, status="running")
                 cmd = [sys.executable, "-u", str(bk.ROOT / "main.py"), "--flow", "validate", "--po", it["po"]]
-                if it.get("plan"):
+                if it.get("plan") and not cancel_old:
                     cmd += ["--plan", it["plan"]]
-                if cancel:                      # cancel mode: only Cancel > Cancel Document (no Approve / PDF)
+                if cancel_old:                  # cancel every plan of the order except the last one
+                    cmd.append("--cancel-old")
+                elif cancel:                    # cancel mode: only Cancel > Cancel Document (no Approve / PDF)
                     cmd.append("--cancel")
                 else:
                     if approve:
@@ -953,10 +956,20 @@ class _ValRunner:
                     self._set(it, status="stopped", message="Stopped", seconds=secs)
                 elif rc == 3:
                     self._set(it, status="skipped", seconds=secs,
-                              message="Skipped - no Cancel button on the plan" if cancel
+                              message="Skipped - only 1 Packing Plan, nothing to cancel" if cancel_old
+                              else "Skipped - no Cancel button on the plan" if cancel
                               else "Skipped - no Validate / Approve button on the plan")
-                elif rc == 0 and cancel:
+                elif rc == 0 and (cancel or cancel_old):
                     msg = "Cancelled (plan deleted)"
+                    if cancel_old:
+                        try:
+                            lt2 = log_path.read_text("utf-8", errors="replace")
+                            cp = re.findall(r"CANCELLED_PLANS=([0-9,]*)", lt2)
+                            kp = re.findall(r"KEPT_PLAN=(\d+)", lt2)
+                            nc = len([x for x in (cp[-1] if cp else "").split(",") if x])
+                            msg = f"Cancelled {nc} old plan(s), kept {kp[-1] if kp else '?'}"
+                        except Exception:  # noqa: BLE001
+                            pass
                     self._set(it, status="cancelled", seconds=secs, message=msg)
                     _hist_add(it["invoice"], "cancelled", msg, it.get("plan_no", ""), it.get("plan_pos"))
                 elif rc == 0:
@@ -978,7 +991,7 @@ class _ValRunner:
 _VAL_RUNNER: _ValRunner | None = None
 
 
-_VAL_RUNNER_VERSION = 7   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
+_VAL_RUNNER_VERSION = 8   # bump when _ValRunner's methods/signatures change: st.cache_resource would otherwise keep the OLD object
 
 
 @st.cache_resource
@@ -1169,10 +1182,16 @@ def _render_validate(other_busy: bool = False):
     if not engine_has_cancel:
         st.caption("Cancel needs the new `main.py` and `steps/validate_approve.py` in `rpa_packing_plan/`.")
     cancel_ok = False
+    do_old = False
     if do_cancel:
-        st.error("Cancel DELETES the Packing Plan in Nexus (Cancel > Cancel Document > Delete this Packing Plan). "
+        scope = st.radio("Which Packing Plans?",
+                         ["Only the plan found (first with status New, or the plan no. in the table)",
+                          "All plans of the order, from the top - KEEP the last one (an order with 1 plan is skipped)"],
+                         index=0, disabled=running, key="pk_v_cancel_scope")
+        do_old = str(scope).startswith("All plans")
+        st.error("Cancel DELETES Packing Plans in Nexus (Cancel > Cancel Document > Delete this Packing Plan). "
                  "It cannot be undone. Try one invoice first.")
-        cancel_ok = st.checkbox(f"Yes, I'm sure - delete {len(items)} Packing Plan(s)", value=False,
+        cancel_ok = st.checkbox(f"Yes, I'm sure - delete Packing Plan(s) of {len(items)} invoice(s)", value=False,
                                 disabled=running, key="pk_v_cancel_ok")
     pdf_only = (not do_cancel) and st.checkbox("Only save PDF (plan is already validated / approved)", value=False,
                                                disabled=running, key="pk_v_pdfonly",
@@ -1191,18 +1210,19 @@ def _render_validate(other_busy: bool = False):
     settings = bk.load_settings()
     headless = (not IS_WINDOWS) or bool(settings.get("headless"))
     c1, c2 = st.columns(2)
-    label = (f"🗑 Cancel {len(items)} Packing Plan(s)" if do_cancel else
+    label = (f"🗑 Cancel old Packing Plans of {len(items)} invoice(s) (keep the last)" if do_cancel and do_old else
+             f"🗑 Cancel {len(items)} Packing Plan(s)" if do_cancel else
              f"▶ Save PDF for {len(items)} invoice(s)" if pdf_only else f"▶ Validate {len(items)} invoice(s)")
     if c1.button(label, type="primary", key="pk_v_start", use_container_width=True,
                  disabled=running or blocked or not items or not bk.env_status()["credentials"] or (do_pdf and not pdf_dir)
                  or (do_cancel and not cancel_ok)):
         job = dict(items=items, approve=do_approve, headless=headless, pdf_dir=pdf_dir if do_pdf else "", pdf_only=pdf_only,
-                   cancel=do_cancel)
+                   cancel=do_cancel, cancel_old=do_cancel and do_old)
         if not do_cancel and any(_last_run(bk, i["invoice"]) for i in items):
             st.session_state["pk_v_pending"] = job          # ask first - see the confirmation box below
         else:
             st.session_state.pop("pk_v_pending", None)
-            vr.start(bk, job["items"], job["approve"], job["headless"], job["pdf_dir"], job["pdf_only"], job.get("cancel", False))
+            vr.start(bk, job["items"], job["approve"], job["headless"], job["pdf_dir"], job["pdf_only"], job.get("cancel", False), job.get("cancel_old", False))
             st.rerun()
     if c2.button("■ Stop", key="pk_v_stop", use_container_width=True, disabled=not running):
         vr.stop()
@@ -1224,12 +1244,12 @@ def _render_validate(other_busy: bool = False):
             if b1.button(f"▶ Run all {len(pend['items'])} again", key="pk_v_go_all", use_container_width=True,
                          disabled=blocked):
                 st.session_state.pop("pk_v_pending", None)
-                vr.start(bk, pend["items"], pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"], pend.get("cancel", False))
+                vr.start(bk, pend["items"], pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"], pend.get("cancel", False), pend.get("cancel_old", False))
                 st.rerun()
             if b2.button(f"⏭ Skip already-run, run {len(fresh)} new", key="pk_v_go_new", use_container_width=True,
                          disabled=blocked or not fresh):
                 st.session_state.pop("pk_v_pending", None)
-                vr.start(bk, fresh, pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"], pend.get("cancel", False))
+                vr.start(bk, fresh, pend["approve"], pend["headless"], pend["pdf_dir"], pend["pdf_only"], pend.get("cancel", False), pend.get("cancel_old", False))
                 st.rerun()
             if b3.button("✖ Cancel", key="pk_v_go_no", use_container_width=True):
                 st.session_state.pop("pk_v_pending", None)
