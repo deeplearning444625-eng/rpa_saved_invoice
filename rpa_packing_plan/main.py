@@ -78,8 +78,12 @@ def main() -> int:
         return 2
 
     if args.cancel_old:
-        if args.cancel or args.approve or args.pdf_dir or args.pdf_only or args.plan or args.flow not in (None, "cancel-old"):
-            print("--cancel-old cannot be combined with --cancel, --approve, --pdf-dir, --pdf-only, --plan or another --flow")
+        # the dashboard always passes "--flow validate", so that (or none / cancel-old) is fine
+        if args.flow not in (None, "validate", "cancel-old"):
+            print("--cancel-old only works with the validate / cancel-old flow")
+            return 2
+        if args.cancel or args.approve or args.pdf_dir or args.pdf_only or args.plan:
+            print("--cancel-old cannot be combined with --cancel, --approve, --pdf-dir, --pdf-only or --plan")
             return 2
         args.flow = "cancel-old"
     if args.cancel:
