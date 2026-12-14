@@ -21,7 +21,9 @@ from steps.validate_approve import ValidateApproveStep
 FATAL = ("Gross Weight shows", "must be numbers", "must be bigger", "No PO number", "No Pkg Code", "not found in the dropdown", "No order found", "not found in the Item Packing grid", "Carton file", "No orders found", "Login failed", "has been closed", "closed",
          # after Preview the plan already exists: a retry would create a SECOND Packing Plan, so never retry these
          "Validate was clicked", "Approve was clicked", "Validate button", "Approve button",
-         "PDF step failed")
+         "PDF step failed",
+         # cancel flow: the plan may already be deleted, never click Cancel again on a retry
+         "Cancel was clicked", "NOT cancelled")
 
 # Add future steps here, in order.
 # Flows: pick with --flow. "orders" is the default.
@@ -59,12 +61,24 @@ def main() -> int:
                          "(rebuilt after every saved PDF; empty string = do not build it)")
     ap.add_argument("--pdf-only", action="store_true",
                     help="validate flow: skip Validate/Approve, only save the PDF (plan already validated/approved)")
+    ap.add_argument("--cancel", action="store_true",
+                    help="validate flow: CANCEL (delete) the Packing Plan instead of validating it "
+                         "(toolbar Cancel > Cancel Document). Cannot be combined with --approve / --pdf-dir / --pdf-only")
     ap.add_argument("--fresh", action="store_true", help="ignore saved session")
     args = ap.parse_args()
 
     if args.pdf_only and not args.pdf_dir:
         print("--pdf-only needs --pdf-dir")
         return 2
+
+    if args.cancel:
+        if args.flow not in (None, "validate"):
+            print("--cancel only works with the validate flow")
+            return 2
+        if args.approve or args.pdf_dir or args.pdf_only:
+            print("--cancel cannot be combined with --approve, --pdf-dir or --pdf-only")
+            return 2
+        args.flow = "validate"
 
     cfg = Settings.load()
     if args.headless:
@@ -102,6 +116,7 @@ def main() -> int:
         ValidateApproveStep.pdf_name = args.invoice
         ValidateApproveStep.pdf_only = bool(args.pdf_only)
         ValidateApproveStep.combine_name = args.combine_name
+        ValidateApproveStep.cancel = bool(args.cancel)     # cancel mode: only click Cancel > Cancel Document
     steps = list(FLOWS[flow])
     if args.validate_approve:
         if flow != "invoice":
@@ -146,7 +161,7 @@ def main() -> int:
                         log.error("Could not take a screenshot (the browser window was closed?)")
                     raise
             if flow == "validate" and ValidateApproveStep.skipped:
-                log.info("[bold yellow]Skipped - no Validate / Approve button on the plan[/bold yellow]")
+                log.info("[bold yellow]Skipped - no Cancel button on the plan[/bold yellow]" if args.cancel else "[bold yellow]Skipped - no Validate / Approve button on the plan[/bold yellow]")
                 return 3          # 3 = skipped (not a failure)
             log.info("[bold green]All steps completed[/bold green]")
             return 0
