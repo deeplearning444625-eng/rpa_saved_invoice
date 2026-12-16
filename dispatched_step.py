@@ -379,6 +379,44 @@ def step_10_confirm_sign(page):
         print("10 Ok clicked - Approve button still visible, check debug_dispatched_done.png")
 
 
+def detect_state(page):
+    """Where did step 5 land?  'summary' = Goods Dispatch - Summary (invoice field, step 6-8 needed),
+    'validate' = Preview page with Validate (go on at step 8), 'approve' = Preview page already
+    validated, Approve available (go on at step 9), 'done' = Preview page with no action button
+    (already approved)."""
+    preview = page.get_by_text("Goods Dispatch - Preview").locator("visible=true").first
+    summary = page.get_by_text("Goods Dispatch - Summary").locator("visible=true").first
+    try:
+        preview.or_(summary).first.wait_for(state="visible", timeout=30_000)
+    except PWTimeout:
+        return "summary"                                # unknown page: let the normal steps deal with it
+    if not preview.is_visible():
+        return "summary"
+    page.wait_for_timeout(3_000)                        # let every button render before deciding
+    if action_button(page, "Approve").is_visible():
+        return "approve"
+    if action_button(page, "Validate").is_visible():
+        return "validate"
+    if any(action_button(page, b).is_visible() for b in ("Edit", "Cancel")):
+        return "summary"
+    return "done"
+
+
+def check_invoice_on_page(page, invoice_no):
+    """Safety before signing a dispatch that was prepared earlier: the invoice number must be on the page."""
+    if not invoice_no:
+        return
+    for fr in page.frames:
+        try:
+            if invoice_no in fr.locator("body").inner_text(timeout=5_000):
+                print("  invoice %s found on the Preview page" % invoice_no)
+                return
+        except Exception:
+            pass
+    raise NoRetry("Preview page is already validated but does not show invoice %s - "
+                  "not signing it. Check this dispatch in Nexus." % invoice_no)
+
+
 def run_dispatched_step(page, po_no, invoice_no):
     """Runs all steps and returns the page where the process ended."""
     step_1_open_applications(page)
@@ -386,10 +424,19 @@ def run_dispatched_step(page, po_no, invoice_no):
     step_3_fill_po_number(page, po_no)
     step_4_click_apply(page)
     page, ref = step_5_open_dispatch(page, po_no)
-    raise_if_already_done(page)                # finished dispatch -> skip, don't re-run
-    step_6_fill_invoice_number(page, invoice_no)
-    step_7_click_preview(page)
-    step_8_click_validate(page)
+    state = detect_state(page)
+    if state == "done":                        # finished dispatch -> skip, don't re-run
+        raise AlreadyDone("already approved in Nexus (Preview page has no Validate / Approve button)")
+    if state == "summary":
+        step_6_fill_invoice_number(page, invoice_no)
+        step_7_click_preview(page)
+        step_8_click_validate(page)
+    elif state == "validate":
+        print("6-7 skipped - dispatch is already on the Preview page")
+        step_8_click_validate(page)
+    else:                                      # 'approve'
+        print("6-8 skipped - dispatch is already on the Preview page and validated (Approve available)")
+        check_invoice_on_page(page, invoice_no)
     step_9_click_approve(page)
     step_10_confirm_sign(page)
     return page
