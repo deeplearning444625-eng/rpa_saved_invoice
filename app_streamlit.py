@@ -212,7 +212,6 @@ def start_dispatch(xlsx_path, invoices, opts):
     env.update({
         "NONINTERACTIVE": "1",                    # never wait for 'Press Enter'
         "HEADLESS": "true" if opts["headless"] else "false",
-        "MAX_ATTEMPTS": str(opts["max_attempts"]),
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",
     })
@@ -277,7 +276,6 @@ def dispatch_page():
 
         st.subheader("2 · Options")
         skip_done = st.checkbox("Skip invoices already DONE / UNCERTAIN / SKIPPED in the log", value=True, disabled=busy)
-        max_attempts = st.number_input("Attempts per invoice (rebuild on error)", 1, 10, 3, 1, disabled=busy)
         with st.expander("More"):
             headless = st.checkbox("Headless browser", value=False, disabled=busy)
             if not IS_WINDOWS:
@@ -297,8 +295,7 @@ def dispatch_page():
         c1, c2 = st.columns(2)
         if c1.button("▶ Start dispatch", type="primary", key="d_start", use_container_width=True,
                      disabled=busy or other_busy or not to_run or not confirmed or not saved_path):
-            start_dispatch(saved_path, chosen, dict(redo=not skip_done, headless=headless,
-                                                    max_attempts=int(max_attempts)))
+            start_dispatch(saved_path, chosen, dict(redo=not skip_done, headless=headless))
             st.rerun()
         if c2.button("■ Stop", key="d_stop", disabled=not busy, use_container_width=True):
             kill_robot(st.session_state["dproc"])
