@@ -337,10 +337,38 @@ def step_9_click_approve(page):
     print("9 Approve clicked - Sign dialog open")
 
 
+def find_ok_button(page, timeout_ms=30_000):
+    """Visible Ok / OK / ok button or link in ANY frame; the top-most popup wins."""
+    pat = re.compile(r"^\s*ok\s*$", re.I)
+    waited = 0
+    while waited < timeout_ms:
+        for fr in page.frames:
+            loc = (fr.get_by_role("button", name=pat)
+                   .or_(fr.get_by_role("link", name=pat))
+                   .or_(fr.get_by_text(pat))
+                   .locator("visible=true"))
+            try:
+                if loc.count():
+                    return loc.last                     # last = popup on top
+            except Exception:
+                pass
+        page.wait_for_timeout(500)
+        waited += 500
+    return None
+
+
 def step_10_confirm_sign(page):
     """10 - click Ok in the Sign dialog (Notes are optional, left empty)."""
-    btn = action_button(page, "Ok")
-    btn.wait_for(state="visible", timeout=15_000)
+    btn = find_ok_button(page)
+    if btn is None:
+        page.screenshot(path="debug_ok_not_found.png", full_page=True)
+        for i, fr in enumerate(page.frames):
+            try:
+                txt = fr.locator("body").inner_text(timeout=3_000)[:600]
+            except Exception:
+                txt = "?"
+            print("  frame %d %s:\n    %s" % (i, fr.url[:90], txt.replace("\n", " | ")))
+        raise NoRetry("Ok button not found in the Sign dialog - see debug_ok_not_found.png")
     PROGRESS["sign_clicked"] = True                     # from here on the process is never restarted
     btn.click()
     page.get_by_text("ACKNOWLEDGE SIGNATURE").first.wait_for(state="hidden", timeout=30_000)
