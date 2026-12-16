@@ -21,9 +21,9 @@ Run (PowerShell, from the project folder):
     (the invoice number is only needed when the field on the page is empty)
     (or PO_NUMBER=... and INVOICE_NUMBER=... in .env; PO defaults to the test PO 4502406661)
 
-On a problem it saves debug_dispatched_failed.png and rebuilds the process (back to home, start
-again from step 1) up to MAX_ATTEMPTS times (default 3, set in .env). It never restarts after Ok
-in the Sign dialog was clicked, so a dispatch is not signed twice. Success: debug_dispatched_done.png.
+The process runs once per dispatch (no retries). On a problem it saves debug_dispatched_failed.png
+and stops. If Ok in the Sign dialog was already clicked the result is UNCERTAIN: check it in Nexus.
+Success: debug_dispatched_done.png.
 """
 import os
 import re
@@ -45,7 +45,6 @@ class AlreadyDone(Exception):
 
 
 PROGRESS = {"sign_clicked": False, "note": ""}      # sign_clicked: set just before Ok in the Sign dialog (never restart after that); note: why skipped
-MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
 
 def dispatches_link(page):
@@ -419,54 +418,35 @@ def recover_to_home(context, page):
     return page
 
 
-def run_with_recovery(context, page, po_no, invoice_no, max_attempts=MAX_ATTEMPTS):
-    """Run the whole process; on an error rebuild it (back to home, start again from step 1)
-    up to max_attempts times. Returns (exit_code, final_page).
+def run_with_recovery(context, page, po_no, invoice_no):
+    """Run the whole process ONCE (no retries). Returns (exit_code, final_page).
     exit_code: 0 = done, 1 = failed, 2 = Ok in the Sign dialog was clicked but the result is uncertain,
     3 = skipped because the dispatch was already approved."""
-    for attempt in range(1, max_attempts + 1):
-        print("\n=== Attempt %d/%d ===" % (attempt, max_attempts))
+    try:
+        final_page = run_dispatched_step(page, po_no, invoice_no)
+        final_page.screenshot(path="debug_dispatched_done.png")
+        print("\nDispatched_Step finished.")
+        return 0, final_page
+    except AlreadyDone as e:
+        PROGRESS["note"] = str(e)
+        print("SKIPPED: %s - not re-running this dispatch." % e)
         try:
-            final_page = run_dispatched_step(page, po_no, invoice_no)
-            final_page.screenshot(path="debug_dispatched_done.png")
-            print("\nDispatched_Step finished.")
-            return 0, final_page
-        except AlreadyDone as e:
-            PROGRESS["note"] = str(e)
-            print("SKIPPED: %s - not re-running this dispatch." % e)
-            try:
-                context.pages[-1].screenshot(path="debug_dispatched_skipped.png")
-            except Exception:
-                pass
-            return 3, None
-        except Exception as e:
-            text = str(e).splitlines()[0][:200] if str(e) else ""
-            print("FAILED (attempt %d): %s %s" % (attempt, type(e).__name__, text))
-            try:
-                last = context.pages[-1]
-                last.screenshot(path="debug_dispatched_failed_attempt%d.png" % attempt)
-                last.screenshot(path="debug_dispatched_failed.png")
-                print("Screenshot: debug_dispatched_failed_attempt%d.png" % attempt)
-            except Exception:
-                pass
-            if PROGRESS["sign_clicked"]:
-                print("Ok in the Sign dialog was already clicked - NOT restarting (it could sign twice).")
-                print("Please check this dispatch in Nexus.")
-                return 2, None
-            if isinstance(e, NoRetry):
-                print("Restarting cannot fix this - stopping.")
-                return 1, None
-            if attempt == max_attempts:
-                break
-            wait = 5 * attempt
-            print("Rebuilding: waiting %ds, back to home, starting again from step 1..." % wait)
-            time.sleep(wait)
-            try:
-                page = recover_to_home(context, page)
-            except Exception as e2:
-                print("  recovery problem:", str(e2).splitlines()[0][:200] if str(e2) else type(e2).__name__)
-    print("Gave up after %d attempts." % max_attempts)
-    return 1, None
+            context.pages[-1].screenshot(path="debug_dispatched_skipped.png")
+        except Exception:
+            pass
+        return 3, None
+    except Exception as e:
+        text = str(e).splitlines()[0][:200] if str(e) else ""
+        print("FAILED: %s %s" % (type(e).__name__, text))
+        try:
+            context.pages[-1].screenshot(path="debug_dispatched_failed.png")
+            print("Screenshot: debug_dispatched_failed.png")
+        except Exception:
+            pass
+        if PROGRESS["sign_clicked"]:
+            print("Ok in the Sign dialog was already clicked - please check this dispatch in Nexus.")
+            return 2, None
+        return 1, None
 
 
 def open_session(p):
