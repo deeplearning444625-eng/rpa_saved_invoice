@@ -31,7 +31,7 @@ Keep these files in the same folder:
 
 Run (PowerShell, from the project folder):
     python orders_step.py 4502408413 6634365323   <- order number to search, then the HAWB number to type
-    (or ORDER_NUMBER=... / HAWB_NUMBER=... in .env; with neither it uses the test values 4502408413 / 6634365323)
+    (or ORDER_NUMBER=... / HAWB_NUMBER=... in .env; with neither the script stops without doing anything)
     python orders_step.py 4502408413 6634365323 --dry-run   <- stops before the Reopen click
     python orders_step.py 4502408413 6634365323 --no-approve <- does everything except the Approve click
     python orders_step.py 4502408413 6634365323 --no-sign    <- clicks Approve, stops at the Sign pop-up before Ok
@@ -41,7 +41,7 @@ BATCH (many orders, 1 order = 1 HAWB number):
     python orders_step.py --batch my_orders.xlsx        <- or any .csv / .txt / .xlsx file
     The list has one row per order:   order number, HAWB number   (a header row is fine; .xlsx = columns A and B)
     Each order starts clean from the home page. Every result is added to orders_results.csv
-    (DONE / FAILED / CHECK / NO HAWB). Started again, the batch skips orders already DONE (--redo runs them again).
+    (DONE / FAILED / CHECK / NO HAWB). Started again, the batch skips orders already DONE or CHECK (--redo runs them again).
     If an order fails AFTER Approve was clicked it is NOT repeated (status CHECK - look at it by hand).
     Problems a retry cannot fix (2 result rows, 2 Packing List rows) are NOT repeated either (status FAILED).
     The test flags (--dry-run / --no-approve / --no-sign) work in batch mode too; results are then marked TEST.
@@ -89,8 +89,8 @@ STATE = {"approved": False}                            # set when Approve was cl
 NO_SIGN = "--no-sign" in sys.argv[1:]                  # stop at the Sign pop-up, before clicking Ok
 NO_APPROVE = "--no-approve" in sys.argv[1:]            # stop just before the final Approve click
 DRY_RUN = "--dry-run" in sys.argv[1:]                  # only when you type --dry-run (no environment variable)
-ORDER_NUMBER = (_ARGS[0] if _ARGS else os.getenv("ORDER_NUMBER", "4502408413")).strip().strip('"')
-HAWB_NUMBER = (_ARGS[1] if len(_ARGS) > 1 else os.getenv("HAWB_NUMBER", "6634365323")).strip().strip('"')
+ORDER_NUMBER = (_ARGS[0] if _ARGS else os.getenv("ORDER_NUMBER", "")).strip().strip('"')
+HAWB_NUMBER = (_ARGS[1] if len(_ARGS) > 1 else os.getenv("HAWB_NUMBER", "")).strip().strip('"')
 
 # XPath filter: a real, editable text box (never a button / submit / checkbox input)
 TEXT_INPUT = ("input[(not(@type) or @type='text' or @type='search') "
@@ -476,6 +476,9 @@ def step_7_click_reopen(page):
             hawb_field(page, timeout_ms=3_000)
         except PWTimeout:
             raise PWTimeout("Reopen button not found and the page is not editable")
+        if DRY_RUN:
+            print("7 --dry-run - order is already reopened, nothing changed")
+            return "dry"
         print("7 Reopen button not shown but the page is already editable - already reopened, skipping 7-8")
         return "already"
     if DRY_RUN:
@@ -1058,13 +1061,13 @@ def log_result(order, hawb, status, note=""):
 
 
 def load_done():
-    """Orders already finished (status DONE) in the results file - skipped when the batch is started again."""
+    """Orders with status DONE or CHECK in the results file - skipped when the batch is started again."""
     done = set()
     if os.path.exists(RESULTS_FILE):
         try:
             with open(RESULTS_FILE, newline="", encoding="utf-8-sig") as f:
                 for row in csv.DictReader(f):
-                    if (row.get("status") or "").strip() == "DONE":
+                    if (row.get("status") or "").strip() in ("DONE", "CHECK"):
                         done.add((row.get("order") or "").strip())
         except OSError:
             pass
@@ -1074,7 +1077,7 @@ def load_done():
 def run_batch(context, page, home_url, pairs):
     """Process every (order, HAWB) pair of the list, one after the other. Returns the exit code."""
     test_mode = DRY_RUN or NO_APPROVE or NO_SIGN
-    done = set() if (REDO or test_mode) else load_done()
+    done = set() if (REDO or DRY_RUN) else load_done()
     results = []
     total = len(pairs)
     for n, (order, hawb) in enumerate(pairs, 1):
@@ -1082,8 +1085,8 @@ def run_batch(context, page, home_url, pairs):
         print("# Order %d/%d : %s     HAWB : %s" % (n, total, order, hawb or "(missing)"))
         print("#" * 72)
         if order in done:
-            print("  already DONE in %s - skipped (use --redo to run it again)" % RESULTS_FILE)
-            results.append((order, hawb, "SKIPPED", "already DONE"))
+            print("  already DONE or CHECK in %s - skipped (use --redo to run it again)" % RESULTS_FILE)
+            results.append((order, hawb, "SKIPPED", "already DONE or CHECK"))
             continue
         if not hawb:
             print("  no HAWB number in the list for this order - skipped")
@@ -1122,6 +1125,8 @@ def main():
     if pairs is not None:
         print("List file:", BATCH_FILE, "-", len(pairs), "order(s)")
     else:
+        if not ORDER_NUMBER or not HAWB_NUMBER:
+            raise SystemExit("Missing order or HAWB number. Use: python orders_step.py ORDER HAWB   or   --batch list.csv")
         print("Order number:", ORDER_NUMBER)
         print("HAWB number :", HAWB_NUMBER)
     exit_code = 0
