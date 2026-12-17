@@ -456,6 +456,46 @@ def o_log_status():
     return status
 
 
+def o_finished():
+    """Orders that have DONE or CHECK anywhere in the results file (orders_step skips the same ones)."""
+    if O_RESULTS_CSV.exists():
+        try:
+            df = pd.read_csv(O_RESULTS_CSV, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+            return set(df.loc[df["status"].isin(["DONE", "CHECK"]), "order"])
+        except Exception:
+            pass
+    return set()
+
+
+def o_select_table(table, src_key, disabled):
+    """Order table with a 'Run' tickbox column. Returns the ticked orders.
+    The ticks are remembered when 'last status' changes or you switch pages; a new list ticks everything."""
+    ss = st.session_state
+    orders = table["order (PO)"].tolist()
+    c1, c2 = st.columns(2)
+    tick_all = c1.button("Select all", disabled=disabled, use_container_width=True, key="o_all")
+    clear_all = c2.button("Clear all", disabled=disabled, use_container_width=True, key="o_none")
+    if ss.get("o_sel_src") != src_key or tick_all:
+        ss["o_sel"], ss["o_sig"] = set(orders), None
+    elif clear_all:
+        ss["o_sel"], ss["o_sig"] = set(), None
+    ss["o_sel_src"] = src_key
+
+    sig = table.to_csv(index=False)
+    if ss.get("o_sig") != sig or f"o_pick_{ss.get('o_ver', 0)}" not in ss:
+        base = table.copy()
+        base.insert(0, "Run", [o in ss["o_sel"] for o in orders])
+        ss["o_base"], ss["o_sig"], ss["o_ver"] = base, sig, ss.get("o_ver", 0) + 1
+
+    edited = st.data_editor(ss["o_base"], hide_index=True, use_container_width=True,
+                            disabled=True if disabled else list(table.columns),
+                            key=f"o_pick_{ss['o_ver']}")
+    chosen = edited.loc[edited["Run"], "order (PO)"].tolist()
+    ss["o_sel"] = set(chosen)
+    st.caption(f"{len(chosen)} of {len(orders)} orders ticked")
+    return chosen
+
+
 def o_read_log():
     if not O_LOG_FILE.exists():
         return ""
@@ -570,9 +610,7 @@ def orders_page():
             cols["order (PO)"] = [o for o, _ in plan]
             cols["HAWB (AWB)"] = [h or "(missing)" for _, h in plan]
             cols["last status"] = [status.get(o, "") for o, _ in plan]
-            st.dataframe(pd.DataFrame(cols), hide_index=True, use_container_width=True)
-            chosen = st.multiselect("Orders to run", [o for o, _ in plan],
-                                    default=[o for o, _ in plan], disabled=busy)
+            chosen = o_select_table(pd.DataFrame(cols), src_key, busy)
         elif src_key is None:
             st.caption("Excel: columns are found by their headers (Order ... / HAWB ...); without headers "
                        "column A = order and column B = HAWB. CSV / text: `order,hawb` per line.")
@@ -580,7 +618,7 @@ def orders_page():
         st.subheader("2 · Options")
         mode_key = st.radio("What should the robot do?", list(O_MODES), format_func=lambda k: O_MODES[k][0],
                             disabled=busy)
-        skip_done = st.checkbox("Skip orders already DONE in the results log", value=True, disabled=busy)
+        skip_done = st.checkbox("Skip orders already DONE or CHECK in the results log", value=True, disabled=busy)
         max_attempts = st.number_input("Attempts per order (rebuild on error)", 1, 10, 3, 1, disabled=busy)
         with st.expander("More"):
             headless = st.checkbox("Headless browser", value=False, disabled=busy)
@@ -588,7 +626,8 @@ def orders_page():
                 headless = True                   # a server has no screen
 
         run_list = [o for o in chosen if hawb_of.get(o)]
-        to_run = [o for o in run_list if not (skip_done and mode_key == "full" and status.get(o) == "DONE")]
+        finished = o_finished() if skip_done and mode_key != "dry" else set()
+        to_run = [o for o in run_list if o not in finished]
 
         st.subheader("3 · Run")
         needs_confirm = mode_key != "dry"
@@ -598,7 +637,7 @@ def orders_page():
         elif needs_confirm:
             st.warning("This robot **reopens** the packing lists and types the HAWB number in Infor Nexus.")
         if run_list and not to_run:
-            st.info("Every selected order is already DONE in the results log. Untick the skip option to run them again.")
+            st.info("Every ticked order is already DONE or CHECK in the results log. Untick the skip option to run them again.")
         confirmed = (not needs_confirm) or st.checkbox(
             "I understand the selected orders will be changed in Infor Nexus", value=False, disabled=busy)
         if other_busy:
@@ -608,7 +647,7 @@ def orders_page():
                      disabled=busy or other_busy or not to_run or not confirmed):
             UPLOAD_DIR.mkdir(exist_ok=True)
             run_file = UPLOAD_DIR / f"orders_run_{datetime.now():%Y%m%d_%H%M%S}.csv"
-            run_file.write_text("order,hawb\n" + "\n".join(f"{o},{hawb_of[o]}" for o in run_list) + "\n",
+            run_file.write_text("order,hawb\n" + "\n".join(f"{o},{hawb_of[o]}" for o in to_run) + "\n",
                                 encoding="utf-8")
             start_orders(run_file, mode_key, dict(redo=not skip_done, headless=headless,
                                                   max_attempts=int(max_attempts)))
