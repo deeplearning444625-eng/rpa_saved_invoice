@@ -481,6 +481,31 @@ def o_select_table(table, src_key, disabled):
         ss["o_sel"], ss["o_sig"] = set(), None
     ss["o_sel_src"] = src_key
 
+    name_col = "invoice" if "invoice" in table else "order (PO)"     # one-list mode has no invoice numbers
+    names = [str(v).upper() for v in table[name_col]]
+    states = [v or "(not run)" for v in table["last status"]]
+    with st.expander("Pick by invoice number or status", expanded=True):
+        typed = st.text_area("Invoice numbers" if name_col == "invoice" else "Order numbers",
+                             placeholder="Separate with spaces, commas or new lines",
+                             disabled=disabled, key="o_typed")
+        by_no = st.button("Tick these numbers only", disabled=disabled, key="o_by_no")
+        want_states = st.multiselect("Last status", sorted(set(states)), disabled=disabled, key="o_states")
+        by_state = st.button("Tick this status only", disabled=disabled, key="o_by_state")
+        if by_no:
+            want = [w for w in re.split(r"[\s,;]+", typed.upper()) if w]
+            if want:
+                ss["o_sel"], ss["o_sig"] = {o for o, n in zip(orders, names) if n in want}, None
+                unknown = [w for w in want if w not in names]
+                if unknown:
+                    st.warning(f"Not in the list: {', '.join(unknown)}")
+            else:
+                st.warning("Type at least one number first.")
+        if by_state:
+            if want_states:
+                ss["o_sel"], ss["o_sig"] = {o for o, x in zip(orders, states) if x in want_states}, None
+            else:
+                st.warning("Choose a status first.")
+
     sig = table.to_csv(index=False)
     if ss.get("o_sig") != sig or f"o_pick_{ss.get('o_ver', 0)}" not in ss:
         base = table.copy()
