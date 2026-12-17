@@ -19,7 +19,7 @@ so keep these files in the same folder:
 Run (PowerShell, from the project folder):
     python dispatched_step.py 4502406661 SC260489     <- PO number, then invoice number
     (the invoice number is only needed when the field on the page is empty)
-    (or PO_NUMBER=... and INVOICE_NUMBER=... in .env; PO defaults to the test PO 4502406661)
+    (or PO_NUMBER=... and INVOICE_NUMBER=... in .env; there is no default PO)
 
 The process runs once per dispatch (no retries). On a problem it saves debug_dispatched_failed.png
 and stops. If Ok in the Sign dialog was already clicked the result is UNCERTAIN: check it in Nexus.
@@ -243,8 +243,9 @@ def step_6_fill_invoice_number(page, invoice_no):
     box.scroll_into_view_if_needed()
     current = box.input_value().strip()
     if current:                                         # already filled -> skip this step
-        note = "" if current == invoice_no else " (differs from the given %r - left unchanged)" % invoice_no
-        print("6 Invoice Number already filled: %s - skipped%s" % (current, note))
+        if invoice_no and current.upper() != invoice_no.upper():
+            raise NoRetry("Invoice Number on page is %s, expected %s" % (current, invoice_no))
+        print("6 Invoice Number already filled: %s - skipped" % current)
         return
     if not invoice_no:
         raise NoRetry("Invoice Number field is empty and no invoice number was given")
@@ -376,7 +377,7 @@ def step_10_confirm_sign(page):
         action_button(page, "Approve").wait_for(state="hidden", timeout=30_000)
         print("10 Signed - Approve button gone")
     except PWTimeout:
-        print("10 Ok clicked - Approve button still visible, check debug_dispatched_done.png")
+        raise RuntimeError("Ok clicked but Approve is still visible - check this dispatch in Nexus")
 
 
 def step_edit_back_to_summary(page):
@@ -525,11 +526,13 @@ def open_session(p):
     return browser, context, page
 
 
-PO_NUMBER = (sys.argv[1] if len(sys.argv) > 1 else os.getenv("PO_NUMBER", "4502406661")).strip().strip('"')
+PO_NUMBER = (sys.argv[1] if len(sys.argv) > 1 else os.getenv("PO_NUMBER", "")).strip().strip('"')
 INVOICE_NUMBER = (sys.argv[2] if len(sys.argv) > 2 else os.getenv("INVOICE_NUMBER", "")).strip().strip('"')
 
 
 def main():
+    if not PO_NUMBER:
+        sys.exit("Missing PO number. Use: python dispatched_step.py PO INVOICE")
     print("PO number:", PO_NUMBER, "| Invoice:", INVOICE_NUMBER)
     exit_code = 0
     with sync_playwright() as p:
