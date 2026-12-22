@@ -906,7 +906,7 @@ with right:
         st.dataframe(df, use_container_width=True, hide_index=True)
 
     st.subheader("Saved PDFs")
-    pdfs = sorted(OUTPUT_DIR.glob("*_INV.pdf"), key=lambda p: p.stat().st_mtime, reverse=True) \
+    pdfs = sorted(OUTPUT_DIR.glob("*[-_]INV.pdf"), key=lambda p: p.stat().st_mtime, reverse=True) \
         if OUTPUT_DIR.exists() else []
     if pdfs:
         if IS_WINDOWS and st.button("📂 Open output folder"):
