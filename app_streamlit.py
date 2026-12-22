@@ -21,12 +21,14 @@ next to this file (+ `pip install xlrd` only if the consignee file is an old .xl
 (falls back to NEXUS_USER / NEXUS_PASS) and needs INFOR_URL in .env.
 """
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -911,6 +913,13 @@ with right:
     if pdfs:
         if IS_WINDOWS and st.button("📂 Open output folder"):
             os.startfile(str(OUTPUT_DIR))          # Windows
+        buf = io.BytesIO()                         # one ZIP with every PDF, not only the 30 listed
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in pdfs:
+                z.write(p, arcname=p.name)
+        st.download_button(f"⬇ Download all ({len(pdfs)} PDFs, ZIP)", buf.getvalue(),
+                           file_name=f"invoices_{datetime.now():%Y%m%d_%H%M}.zip",
+                           mime="application/zip", key="dl_all", disabled=running)
         for p in pdfs[:30]:
             a, b = st.columns([3, 1])
             a.write(f"📄 {p.name}  ·  {p.stat().st_size / 1024:,.0f} KB  ·  "
