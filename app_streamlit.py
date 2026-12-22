@@ -769,7 +769,7 @@ elif mode == MODE_ORDERS:
 else:
     st.title("🧾 Nexus Invoice PDF Robot")
     st.caption("Upload the Excel list → the robot opens each invoice in Infor Nexus and saves "
-               "`<invoice>-INV.pdf` into `output_pdfs`.")
+               "`<invoice>_INV.pdf` into `output_pdfs`.")
 
 env_vals = dotenv_values(BASE / ".env")
 if mode == MODE_ORDERS:
@@ -906,7 +906,7 @@ with right:
         st.dataframe(df, use_container_width=True, hide_index=True)
 
     st.subheader("Saved PDFs")
-    pdfs = sorted(OUTPUT_DIR.glob("*-INV.pdf"), key=lambda p: p.stat().st_mtime, reverse=True) \
+    pdfs = sorted(OUTPUT_DIR.glob("*_INV.pdf"), key=lambda p: p.stat().st_mtime, reverse=True) \
         if OUTPUT_DIR.exists() else []
     if pdfs:
         if IS_WINDOWS and st.button("📂 Open output folder"):
