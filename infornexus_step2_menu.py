@@ -285,7 +285,7 @@ def step_3_2_and_3_save_financial_pdf(page, invoice_no):
     3.3 save the PDF to output_pdfs/ (replaces markers 3-6 = print dialog).
     Every source is validated (%PDF header) before anything is written."""
     OUTPUT_DIR.mkdir(exist_ok=True)
-    target = OUTPUT_DIR / f"{invoice_no}-INV.pdf"
+    target = OUTPUT_DIR / f"{invoice_no}_INV.pdf"
     if target.exists():
         target.unlink()                      # remove a broken file from an earlier run
     ctx = page.context
@@ -380,7 +380,7 @@ def step_3_2_gui_print(page, invoice_no):
     dialog with print_gui.py (default; PRINT_MODE=direct in .env switches to direct capture)."""
     from print_gui import save_pdf_via_print_dialog
     OUTPUT_DIR.mkdir(exist_ok=True)
-    target = OUTPUT_DIR / f"{invoice_no}-INV.pdf"
+    target = OUTPUT_DIR / f"{invoice_no}_INV.pdf"
     page.get_by_text("ADIDAS FINANCIAL INVOICE PDF", exact=True).first.click()
     print("3.2 ADIDAS FINANCIAL INVOICE PDF clicked")
     page.wait_for_timeout(4_000)          # let the PDF viewer finish loading
@@ -665,7 +665,7 @@ def main():
         failures_in_a_row = 0
         for n, inv in enumerate(invoices, start=1):
             print(f"\n===== [{n}/{len(invoices)}] {inv} =====")
-            if skip_existing and (OUTPUT_DIR / f"{inv}-INV.pdf").exists():
+            if skip_existing and any((OUTPUT_DIR / f"{inv}{s}INV.pdf").exists() for s in "_-"):
                 print("PDF already exists - skipped (SKIP_EXISTING=false to redo)")
                 results.append((inv, "SKIPPED", "PDF already exists"))
                 continue
@@ -676,7 +676,7 @@ def main():
             try:
                 back_to_home(context, page)
                 process_invoice(page, inv, dates.get(inv))
-                results.append((inv, "OK", f"{inv}-INV.pdf"))
+                results.append((inv, "OK", f"{inv}_INV.pdf"))
                 failures_in_a_row = 0
             except (PWTimeout, RuntimeError) as e:
                 msg = str(e).splitlines()[0][:200]
