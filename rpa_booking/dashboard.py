@@ -277,7 +277,7 @@ def _plan_header(data):
 
 def read_packing_plan(data):
     """Packing Plan workbook (one row per PO line; columns Inv No., PO Number, PACKING PLAN, Customer Request Date,
-    Season, Order, DESCRIPTION, Ordered Quantity) -> (jobs, error). One job per Inv No., in file order:
+    Season, DESCRIPTION, Ordered Quantity) -> (jobs, error). One job per Inv No., in file order:
     dict(invoice, plan_ref, date, season, pcs, po_map={PO: product text}, notes=[...])."""
     found = _plan_header(data)
     if not found:
@@ -310,8 +310,8 @@ def read_packing_plan(data):
         d = _iso(cell(r, "customer_request_date_crd"))
         if d and d not in g["dates"]:
             g["dates"].append(d)
-        if not g["season"] and cell(r, "season") and cell(r, "order"):
-            g["season"] = f'{cell(r, "season")}-{cell(r, "order")}'      # FW27 + SMS -> FW27-SMS
+        if not g["season"]:
+            g["season"] = cell(r, "season")          # season only (FW27): the Order column is not used
         try:
             g["pcs"] += int(float(cell(r, "", qty_i))) if qty_i is not None else 0
         except ValueError:
@@ -378,8 +378,8 @@ def _all_sheets(data):
 
 def read_consignees(data):
     """Consignee workbook (one sheet per customer; A2 = '( CUSTOMER NO. 000063)', then the address lines, then
-    ATTN / TEL / FAX) -> ({customer key: dict(no, header, address)}, error). header = the "( CUSTOMER NO. ...)" line as written;
-    address = the lines before ATTN joined by ', '."""
+    ATTN / TEL / FAX, all of which are kept) -> ({customer key: dict(no, header, address)}, error). header = the "( CUSTOMER NO. ...)" line as written;
+    address = every line after the customer number, up to and including FAX, joined by ', '."""
     try:
         sheets = _all_sheets(data)
     except RuntimeError as e:
@@ -401,10 +401,10 @@ def read_consignees(data):
             continue
         lines = []
         for t in col_a[start + 1:]:
-            if re.match(r"(ATTN|TEL|FAX)\b", t, re.I):
-                break
             if t:
                 lines.append(t)
+            if re.match(r"FAX\b", t, re.I):                 # FAX is the last line of the consignee block
+                break
         if lines:
             out[_cust_key(no)] = dict(no=no, header=head or f"( CUSTOMER NO. {no})", address=", ".join(lines))
     if not out:
