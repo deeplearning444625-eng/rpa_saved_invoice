@@ -311,7 +311,7 @@ def read_packing_plan(data):
         if d and d not in g["dates"]:
             g["dates"].append(d)
         if not g["season"]:
-            g["season"] = cell(r, "season")          # season only (FW27): the Order column is not used
+            g["season"] = f'{cell(r, "season")}-SMS' if cell(r, "season") else ""      # FW27 -> FW27-SMS (Order column is not used)
         try:
             g["pcs"] += int(float(cell(r, "", qty_i))) if qty_i is not None else 0
         except ValueError:
